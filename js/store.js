@@ -170,6 +170,38 @@ export function dateTimeToMs(dStr, tStr) {
   return dt.getTime();
 }
 
+export const DEFAULT_TODAY_ORDER = [
+  'ring',
+  'checklist',
+  'anki',
+  'lectures',
+  'autopilot',
+  'live_quote',
+  'entry',
+  'caffeine',
+  'wake',
+  'recent',
+  'timer'
+];
+
+export function normalizeTodayOrder(order) {
+  const validSet = new Set(DEFAULT_TODAY_ORDER);
+  const seen = new Set();
+  const out = [];
+  if (Array.isArray(order)) {
+    for (const k of order) {
+      if (validSet.has(k) && !seen.has(k)) {
+        seen.add(k);
+        out.push(k);
+      }
+    }
+  }
+  for (const k of DEFAULT_TODAY_ORDER) {
+    if (!seen.has(k)) out.push(k);
+  }
+  return out;
+}
+
 export function createDefaultState() {
   return {
     // Fokus-Tracker compatible core fields
@@ -197,7 +229,12 @@ export function createDefaultState() {
       d_ent: false,
       tdt: false,
       weekViewMode: 'list', // 'list' | 'calendar'
-      weekPensumOpen: true
+      weekPensumOpen: true,
+      weekEventsOpen: true,
+      weekCatalogOpen: false,
+      weekModulesOpen: false,
+      plannerApiOpen: false,
+      todayOrder: [...DEFAULT_TODAY_ORDER]
     },
 
     // StudyFlow extensions (schemaVersion 2)
@@ -206,6 +243,7 @@ export function createDefaultState() {
     autoLogLectures: true,
     lectureAttendance: {}, // { [uid]: 'attended' | 'skipped' }
     eventOverrides: {},    // { [uid]: 'lecture' | 'exercise' | 'cancelled' }
+    slotRules: {},         // { [slotKey]: { attendance, liveReviewMinutes, videoStudyMinutes, createsAnki, triggersHomework, homeworkMode, customFollowUpTitle, customFollowUpMin, updatedAt } }
     restDays: {},          // { 'YYYY-MM-DD': true } manual rest days protecting streak (#1)
     ankiDoneDays: {},      // { 'YYYY-MM-DD': true|false } manual daily Anki check-off (even when cards remain)
     autopilotHandled: {},  // { [uid]: timestamp } already accepted or dismissed autopilot suggestions
@@ -291,7 +329,34 @@ class Store {
     this._entriesByDate = null;
     this._dirtySync = false;
     this.lastStorageError = '';
-    this._undoStack = []; // In-memory snapshots for Strg+Z / Undo Toast (#7)
+    this._undoStack = []; // In-memory snapshots for Strg+Z / Undo Button (max 15)
+    this._manualUndoInBatch = false;
+    this._committedJson = '';
+    this._committedSig = '';
+    this._syncCommittedSnapshot();
+  }
+
+  _undoComparableSig(st) {
+    try {
+      const clone = { ...st };
+      delete clone.updatedAt;
+      delete clone.ui;
+      delete clone.lb;
+      delete clone.icsUpdatedAt;
+      return JSON.stringify(clone);
+    } catch {
+      return '';
+    }
+  }
+
+  _syncCommittedSnapshot() {
+    try {
+      this._committedJson = JSON.stringify(this.state);
+      this._committedSig = this._undoComparableSig(this.state);
+    } catch {
+      this._committedJson = '';
+      this._committedSig = '';
+    }
   }
 
   setReconcileHook(fn) {
@@ -315,13 +380,23 @@ class Store {
 
   pushUndo(label = 'Aktion') {
     try {
-      this._undoStack.push({ label, snapshot: JSON.stringify(this.state), ts: Date.now() });
-      if (this._undoStack.length > 8) this._undoStack.shift();
+      const snap = JSON.stringify(this.state);
+      this._undoStack.push({ label, snapshot: snap, ts: Date.now() });
+      if (this._undoStack.length > 15) this._undoStack.shift();
+      this._manualUndoInBatch = true;
     } catch { /* ignore */ }
   }
 
   canUndo() {
     return this._undoStack.length > 0;
+  }
+
+  peekUndoLabel() {
+    return this._undoStack.length ? (this._undoStack[this._undoStack.length - 1].label || 'Letzte Änderung') : '';
+  }
+
+  getUndoCount() {
+    return this._undoStack.length;
   }
 
   undo() {
@@ -356,7 +431,7 @@ class Store {
       }
 
       // Bump mapMeta for any map key changed, restored, or removed by undo
-      const mapFields = ['w', 'sx', 'dayNotes', 'eventOverrides', 'lectureAttendance', 'restDays', 'ankiDoneDays', 'modules'];
+      const mapFields = ['w', 'sx', 'dayNotes', 'eventOverrides', 'slotRules', 'lectureAttendance', 'restDays', 'ankiDoneDays', 'workloadDismissed', 'modules'];
       if (!restored.mapMeta) restored.mapMeta = {};
       for (const mapName of mapFields) {
         const prevObj = prevState[mapName] || {};
@@ -374,12 +449,27 @@ class Store {
         }
       }
 
+      // Preserve current UI view preferences (collapse states, active view mode, todayOrder) while restoring data
+      restored.ui = { ...(restored.ui || {}), ...(prevState.ui || {}) };
+      if (
+        prevState.goal !== restored.goal ||
+        prevState.mode !== restored.mode ||
+        prevState.sl !== restored.sl ||
+        prevState.cl !== restored.cl ||
+        JSON.stringify(prevState.planningPrefs) !== JSON.stringify(restored.planningPrefs)
+      ) {
+        restored.settingsUpdatedAt = nowTs;
+      }
+      if (JSON.stringify(prevState.ai?.rhythmNotes) !== JSON.stringify(restored.ai?.rhythmNotes) || prevState.ai?.energyMode !== restored.ai?.energyMode) {
+        restored.aiPrefsUpdatedAt = nowTs;
+      }
+
       restored.deletedIds = deletedIds;
       restored.updatedAt = nowTs;
       this.state = restored;
       this.invalidateCaches();
       if (this._reconcileHook) this._reconcileHook({ todayStr: toDateStr() });
-      this.save();
+      this.save({ skipUndo: true });
       return item.label;
     } catch {
       return null;
@@ -412,7 +502,7 @@ class Store {
     const merged = {
       ...def,
       ...data,
-      ui: { ...def.ui, ...(data.ui || {}) },
+      ui: { ...def.ui, ...(data.ui || {}), todayOrder: normalizeTodayOrder(data.ui?.todayOrder) },
       anki: { ...def.anki, ...(data.anki || {}) },
       planningPrefs: { ...def.planningPrefs, ...(data.planningPrefs || {}) },
       ai: { ...def.ai, ...(data.ai || {}) },
@@ -421,6 +511,7 @@ class Store {
       modules: { ...(data.modules || {}) },
       lectureAttendance: { ...(data.lectureAttendance || {}) },
       eventOverrides: { ...(data.eventOverrides || {}) },
+      slotRules: { ...(data.slotRules || {}) },
       restDays: { ...(data.restDays || {}) },
       ankiDoneDays: { ...(data.ankiDoneDays || {}) },
       autopilotHandled: { ...(data.autopilotHandled || {}) },
@@ -551,7 +642,7 @@ class Store {
     }
     if (this.state.mapMeta && typeof this.state.mapMeta === 'object') {
       for (const mapName of Object.keys(this.state.mapMeta)) {
-        if (mapName === 'modules') continue; // Keep persistent module config timestamps
+        if (mapName === 'modules' || mapName === 'slotRules') continue; // Keep persistent module & slot rule timestamps
         const bucket = this.state.mapMeta[mapName];
         if (!bucket || typeof bucket !== 'object') continue;
         for (const k of Object.keys(bucket)) {
@@ -577,15 +668,38 @@ class Store {
     return trimmed;
   }
 
-  save({ skipSync = false, silent = false, preserveTimestamp = false, fromBackgroundSync = false } = {}) {
+  save({ skipSync = false, silent = false, preserveTimestamp = false, fromBackgroundSync = false, skipUndo = false, undoLabel = '' } = {}) {
     if (!preserveTimestamp) this.state.updatedAt = Date.now();
     this.invalidateCaches();
     this._pruneOldMetadata(90);
     this._trimOldChatProposals(5);
 
+    const nextSig = this._undoComparableSig(this.state);
+    if (
+      !silent &&
+      !fromBackgroundSync &&
+      !skipUndo &&
+      !this._manualUndoInBatch &&
+      this._committedJson &&
+      nextSig &&
+      this._committedSig &&
+      nextSig !== this._committedSig
+    ) {
+      this._undoStack.push({
+        label: undoLabel || 'Letzte Änderung',
+        snapshot: this._committedJson,
+        ts: Date.now()
+      });
+      if (this._undoStack.length > 15) this._undoStack.shift();
+    }
+    this._manualUndoInBatch = false;
+
+    const nextJson = JSON.stringify(this.state);
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.state));
+      localStorage.setItem(STORAGE_KEY, nextJson);
       this.lastStorageError = '';
+      this._committedJson = nextJson;
+      this._committedSig = nextSig;
     } catch (err) {
       console.error('Speichern fehlgeschlagen:', err);
       // Emergency trim of bulky chat payloads & retry once
@@ -601,9 +715,12 @@ class Store {
             return m;
           });
         }
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(this.state));
+        const trimmedJson = JSON.stringify(this.state);
+        localStorage.setItem(STORAGE_KEY, trimmedJson);
         recovered = true;
         this.lastStorageError = '';
+        this._committedJson = trimmedJson;
+        this._committedSig = this._undoComparableSig(this.state);
         this._notifyStorageError('Lokaler Speicher war fast voll – ältere KI-Chat-Vorschläge wurden automatisch gekürzt.', 'warn');
       } catch (retryErr) {
         console.error('Speichern auch nach Bereinigung fehlgeschlagen:', retryErr);
@@ -2276,6 +2393,8 @@ class Store {
       mergeMapWithMeta('modules', parsed.modules);
       mergeMapWithMeta('dayNotes', parsed.dayNotes);
       mergeMapWithMeta('eventOverrides', parsed.eventOverrides);
+      mergeMapWithMeta('slotRules', parsed.slotRules);
+      mergeMapWithMeta('workloadDismissed', parsed.workloadDismissed);
       mergeMapWithMeta('restDays', parsed.restDays);
       mergeMapWithMeta('ankiDoneDays', parsed.ankiDoneDays);
       mergeMapWithMeta('lectureAttendance', parsed.lectureAttendance);

@@ -1633,3 +1633,174 @@ textarea.input { resize: vertical; min-height: 82px; }
   line-height: 1;
 }
 .date-chip button:hover { color: var(--danger); }
+
+/* ---------- StudyFlow v24: Undo Button, Plan-Vergleich (Diff), Pro Hub, 1–10 Rating Card & Modular Heute Layout ---------- */
+
+.undo-btn:disabled {
+  opacity: 0.34;
+  cursor: default;
+}
+.undo-btn.has-undo {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--bg-soft);
+}
+.undo-btn.has-undo:hover {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+}
+
+.pro-action-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 8px;
+}
+
+.diff-banner {
+  border-color: rgba(167, 139, 250, 0.45);
+  background: linear-gradient(180deg, rgba(167, 139, 250, 0.08), var(--bg-elev));
+}
+
+.check-item.diff-added {
+  border-style: dashed;
+  border-color: rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.07);
+}
+.check-item.diff-moved {
+  border-style: dashed;
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.08);
+}
+.check-item.diff-removed {
+  border-color: rgba(239, 68, 68, 0.5);
+  background: rgba(239, 68, 68, 0.06);
+  opacity: 0.72;
+}
+.check-item.diff-removed .check-text {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+.check-item.diff-moved-from {
+  opacity: 0.58;
+  border-style: dotted;
+}
+.check-item.diff-skipped,
+.week-cal-block.diff-skipped,
+.week-cal-chip.diff-skipped {
+  opacity: 0.38;
+  filter: grayscale(0.7);
+}
+.check-box.diff-checked {
+  background: var(--kit);
+  border-color: var(--kit);
+  color: #000;
+}
+
+.week-cal-block.is-diff-added,
+.week-cal-chip.is-diff-added {
+  background: rgba(16, 185, 129, 0.14);
+  border: 1.5px dashed var(--kit);
+  color: var(--text);
+}
+.week-cal-block.is-diff-moved,
+.week-cal-chip.is-diff-moved {
+  background: rgba(245, 158, 11, 0.14);
+  border: 1.5px dashed var(--gold);
+  color: var(--text);
+}
+.week-cal-block.is-diff-removed,
+.week-cal-chip.is-diff-removed {
+  border: 1px dashed var(--danger);
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+.week-cal-block.is-diff-moved-origin,
+.week-cal-chip.is-diff-moved-origin {
+  opacity: 0.42;
+  border-style: dotted;
+}
+
+.rating-card {
+  padding: 14px 16px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-soft);
+  border: 1px solid var(--border-strong);
+  margin-top: 4px;
+}
+.rating-card.tone-kit { border-color: rgba(16, 185, 129, 0.48); }
+.rating-card.tone-learn { border-color: rgba(96, 165, 250, 0.48); }
+.rating-card.tone-gold { border-color: rgba(245, 158, 11, 0.48); }
+.rating-card.tone-danger { border-color: rgba(239, 68, 68, 0.48); }
+
+.rating-score-badge {
+  min-width: 68px;
+  height: 54px;
+  padding: 0 10px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 2px;
+  font-size: 1.45rem;
+  font-weight: 760;
+  line-height: 54px;
+  background: var(--bg-elev);
+  border: 1.5px solid var(--border-strong);
+  flex-shrink: 0;
+}
+.rating-score-badge span {
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.rating-score-badge.tone-kit { color: var(--kit); border-color: rgba(16, 185, 129, 0.5); }
+.rating-score-badge.tone-learn { color: var(--learn); border-color: rgba(96, 165, 250, 0.5); }
+.rating-score-badge.tone-gold { color: var(--gold); border-color: rgba(245, 158, 11, 0.5); }
+.rating-score-badge.tone-danger { color: var(--danger); border-color: rgba(239, 68, 68, 0.5); }
+
+.rating-list {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 0.84rem;
+  line-height: 1.45;
+  color: var(--text);
+}
+.rating-list li { margin-bottom: 3px; }
+.rating-next {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: baseline;
+}
+
+.today-mod-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.today-mod-wrap.is-editing {
+  padding: 6px;
+  border-radius: var(--radius);
+  border: 1px dashed var(--border-strong);
+  background: rgba(255, 255, 255, 0.02);
+  cursor: grab;
+}
+:root[data-theme="light"] .today-mod-wrap.is-editing {
+  background: rgba(0, 0, 0, 0.02);
+}
+.today-mod-wrap.is-editing.drag-over {
+  border-color: var(--learn);
+  background: rgba(96, 165, 250, 0.08);
+}
+.today-mod-wrap.is-editing.dragging {
+  opacity: 0.45;
+}
+.today-mod-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 6px 4px;
+  color: var(--text-muted);
+}

@@ -716,9 +716,36 @@ function navigate(tab, opts = {}) {
   window.scrollTo({ top: 0, behavior: 'instant' });
 }
 
+function updateUndoButtons() {
+  const can = store.canUndo();
+  const cnt = store.getUndoCount();
+  const lbl = store.peekUndoLabel();
+  const tipDesktop = can ? `Rückgängig: ${lbl} (Strg+Z · ${cnt})` : 'Nichts zum Rückgängigmachen (Strg+Z)';
+  const tipMobile = can ? `Rückgängig: ${lbl}` : 'Nichts zum Rückgängigmachen';
+  ['undo-btn-desktop', 'undo-btn-mobile'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.disabled = !can;
+    el.classList.toggle('has-undo', can);
+    el.title = id.includes('mobile') ? tipMobile : tipDesktop;
+    el.setAttribute('aria-label', tipMobile);
+  });
+}
+
+function performUndo() {
+  if (!store.canUndo()) {
+    toast('Nichts zum Rückgängigmachen.', 'info');
+    return;
+  }
+  const undone = store.undo();
+  updateUndoButtons();
+  if (undone) toast(`Rückgängig: ${undone}`, 'ok');
+}
+
 function renderCurrentView({ preserveDrafts = false } = {}) {
   const draftSnap = preserveDrafts ? captureViewDrafts() : null;
   updateSyncPills();
+  updateUndoButtons();
   renderBanners();
   const ctx = {
     toast,
@@ -749,8 +776,7 @@ document.addEventListener('keydown', (e) => {
   if (!inInput && (e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
     if (store.canUndo()) {
       e.preventDefault();
-      const undone = store.undo();
-      if (undone) toast(`Rückgängig: ${undone}`, 'ok');
+      performUndo();
     }
     return;
   }
@@ -764,6 +790,8 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+document.getElementById('undo-btn-desktop')?.addEventListener('click', performUndo);
+document.getElementById('undo-btn-mobile')?.addEventListener('click', performUndo);
 document.getElementById('theme-toggle-desktop')?.addEventListener('click', cycleTheme);
 document.getElementById('theme-toggle-mobile')?.addEventListener('click', cycleTheme);
 

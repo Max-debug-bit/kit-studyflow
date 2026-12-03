@@ -64,9 +64,30 @@ function layoutOverlappingBlocks(blocks) {
   return positioned;
 }
 
-export function renderWeekCalendarHtml({ days, calibratedCatalog, estBasis, today = toDateStr(), now = new Date() }) {
+export function renderWeekCalendarHtml({
+  days,
+  calibratedCatalog,
+  estBasis,
+  today = toDateStr(),
+  now = new Date(),
+  planDiff = null,
+  disabledDiffIds = new Set()
+}) {
   let startMin = DEFAULT_START_MIN;
   let endMin = DEFAULT_END_MIN;
+
+  const removedById = new Map((planDiff?.removed || []).map((r) => [r.before.id, r]));
+  const movedFromById = new Map((planDiff?.moved || []).map((m) => [m.before.id, m]));
+  const addedByDay = {};
+  const movedToByDay = {};
+  for (const a of (planDiff?.added || [])) {
+    if (!addedByDay[a.item.d]) addedByDay[a.item.d] = [];
+    addedByDay[a.item.d].push(a);
+  }
+  for (const m of (planDiff?.moved || [])) {
+    if (!movedToByDay[m.item.d]) movedToByDay[m.item.d] = [];
+    movedToByDay[m.item.d].push(m);
+  }
 
   // Prepare per-day blocks and untimed items, adjusting grid bounds if needed
   const dayData = days.map((day) => {
@@ -88,7 +109,7 @@ export function renderWeekCalendarHtml({ days, calibratedCatalog, estBasis, toda
         startMin: s,
         endMin: e,
         timeText: `${l.start}–${l.end}`,
-        title: l.shortName,
+        title: `${l.shortName}${l.hasSlotRule ? ' · Slot' : ''}`,
         meta: l.mode === 'video'
           ? 'Video · Slot frei'
           : (l.location || (l.effectiveType === 'workshop' ? 'Workshop' : l.effectiveType === 'exercise' ? 'Übung' : 'Live-VL')),
@@ -101,6 +122,14 @@ export function renderWeekCalendarHtml({ days, calibratedCatalog, estBasis, toda
       const logged = Math.max(0, Number(it.loggedMin) || 0);
       const remEst = !it.done && logged > 0 && fullEst > logged ? fullEst - logged : fullEst;
       const parsed = parseTimeLabelRange(it.timeLabel, remEst || 45);
+      const remDiff = removedById.get(it.id);
+      const movDiff = movedFromById.get(it.id);
+      const diffState = (remDiff && !disabledDiffIds.has(remDiff.diffId))
+        ? 'removed'
+        : (movDiff && !disabledDiffIds.has(movDiff.diffId))
+          ? 'moved-origin'
+          : '';
+      const diffId = remDiff?.diffId || movDiff?.diffId || '';
       if (parsed) {
         const s = parsed.startMin;
         const e = Math.max(s + 20, parsed.endMin);
@@ -118,10 +147,52 @@ export function renderWeekCalendarHtml({ days, calibratedCatalog, estBasis, toda
           logged,
           est: fullEst,
           remEst: remEst || 45,
-          itemKind: it.kind || 'l'
+          itemKind: it.kind || 'l',
+          diffState,
+          diffId
         });
       } else {
-        untimed.push({ ...it, est: fullEst, logged, remEst: remEst || 45 });
+        untimed.push({ ...it, est: fullEst, logged, remEst: remEst || 45, diffState, diffId });
+      }
+    }
+
+    // Proposed diff ghost blocks (added & moved-to)
+    const ghostEntries = [
+      ...(movedToByDay[day.d] || []).map((m) => ({ diffType: 'moved', diffId: m.diffId, item: m.item, skipped: disabledDiffIds.has(m.diffId) })),
+      ...(addedByDay[day.d] || []).map((a) => ({ diffType: 'added', diffId: a.diffId, item: a.item, skipped: disabledDiffIds.has(a.diffId) }))
+    ];
+    for (const g of ghostEntries) {
+      const est = Number(g.item.estMin) || 60;
+      const parsed = parseTimeLabelRange(g.item.timeLabel, est);
+      if (parsed) {
+        const s = parsed.startMin;
+        const e = Math.max(s + 20, parsed.endMin);
+        if (s < startMin) startMin = Math.floor(s / 60) * 60;
+        if (e > endMin) endMin = Math.min(24 * 60, Math.ceil(e / 60) * 60);
+        blocks.push({
+          kind: 'diff',
+          diffType: g.diffType,
+          diffId: g.diffId,
+          skipped: g.skipped,
+          d: day.d,
+          startMin: s,
+          endMin: e,
+          timeText: `${parsed.startStr}–${parsed.endStr}`,
+          title: g.item.title,
+          est
+        });
+      } else {
+        untimed.push({
+          id: g.diffId,
+          isDiffGhost: true,
+          diffType: g.diffType,
+          diffId: g.diffId,
+          skipped: g.skipped,
+          title: g.item.title,
+          est,
+          logged: 0,
+          remEst: est
+        });
       }
     }
 
@@ -191,13 +262,24 @@ export function renderWeekCalendarHtml({ days, calibratedCatalog, estBasis, toda
             <div class="week-cal-axis-cell week-cal-sticky-left xs soft mono" title="Aufgaben ohne feste Uhrzeit">Ohne<br/>Zeit</div>
             ${dayData.map((day) => `
               <div class="week-cal-untimed-cell day-drop-zone" data-drop-day="${day.d}" data-drop-untimed="1">
-                ${day.untimed.map((it) => `
-                  <div class="week-cal-chip ${it.done ? 'done' : ''}" draggable="true" data-drag-chk="${esc(it.id)}" data-drag-dur="${it.remEst}">
-                    <span class="week-cal-chip-chk" data-chk-toggle="${esc(it.id)}" title="Abhaken">${it.done ? icon('check', 10) : ''}</span>
-                    <span class="week-cal-chip-title" data-chk-edit="${esc(it.id)}" title="${esc(it.title)} (${fmtMin(it.est)})">${esc(it.title)}</span>
-                    ${!it.done ? `<span class="week-cal-chip-dur mono">${it.logged > 0 ? `${it.logged}/${it.est}m` : `~${it.est}m`}</span>` : ''}
-                  </div>
-                `).join('') || '<span class="xs soft" style="opacity:0.45;">—</span>'}
+                ${day.untimed.map((it) => {
+                  if (it.isDiffGhost) {
+                    return `
+                      <div class="week-cal-chip is-diff-${it.diffType} ${it.skipped ? 'diff-skipped' : ''}" data-diff-toggle="${esc(it.diffId)}" style="cursor:pointer;" title="Klicken zum An-/Abwählen">
+                        <span class="week-cal-chip-dur mono">${it.diffType === 'added' ? '+' : '⇄'}</span>
+                        <span class="week-cal-chip-title">${esc(it.title)}</span>
+                        <span class="week-cal-chip-dur mono">~${it.est}m</span>
+                      </div>
+                    `;
+                  }
+                  return `
+                    <div class="week-cal-chip ${it.done ? 'done' : ''} ${it.diffState ? `is-diff-${it.diffState}` : ''}" draggable="true" data-drag-chk="${esc(it.id)}" data-drag-dur="${it.remEst}">
+                      <span class="week-cal-chip-chk" data-chk-toggle="${esc(it.id)}" title="Abhaken">${it.done ? icon('check', 10) : ''}</span>
+                      <span class="week-cal-chip-title" data-chk-edit="${esc(it.id)}" title="${esc(it.title)} (${fmtMin(it.est)})">${esc(it.title)}</span>
+                      ${!it.done ? `<span class="week-cal-chip-dur mono">${it.logged > 0 ? `${it.logged}/${it.est}m` : `~${it.est}m`}</span>` : ''}
+                    </div>
+                  `;
+                }).join('') || '<span class="xs soft" style="opacity:0.45;">—</span>'}
               </div>
             `).join('')}
           </div>
@@ -232,10 +314,25 @@ export function renderWeekCalendarHtml({ days, calibratedCatalog, estBasis, toda
                     const leftPct = blk.col * widthPct;
                     const posStyle = `top:${topPx}px;height:${heightPx}px;left:calc(${leftPct.toFixed(2)}% + 2px);width:calc(${widthPct.toFixed(2)}% - 4px);`;
 
+                    if (blk.kind === 'diff') {
+                      const compact = heightPx < 42;
+                      return `
+                        <div class="week-cal-block is-diff-${blk.diffType} ${blk.skipped ? 'diff-skipped' : ''} ${compact ? 'is-compact' : ''}"
+                          style="${posStyle};cursor:pointer;"
+                          data-diff-toggle="${esc(blk.diffId)}"
+                          title="${blk.diffType === 'added' ? '+ Neu (Vorschlag)' : '⇄ Geändert (Vorschlag)'}: ${esc(blk.title)} (${esc(blk.timeText)}) · Klicken zum An-/Abwählen">
+                          <div class="week-cal-blk-top">
+                            <span class="week-cal-blk-time mono">${blk.diffType === 'added' ? '+ ' : '⇄ '}${esc(blk.timeText)}</span>
+                          </div>
+                          <div class="week-cal-blk-title">${esc(blk.title)}</div>
+                        </div>
+                      `;
+                    }
+
                     if (blk.kind === 'task') {
                       const compact = heightPx < 42;
                       return `
-                        <div class="week-cal-block is-task ${blk.done ? 'is-done' : ''} ${compact ? 'is-compact' : ''}"
+                        <div class="week-cal-block is-task ${blk.done ? 'is-done' : ''} ${blk.diffState ? `is-diff-${blk.diffState}` : ''} ${compact ? 'is-compact' : ''}"
                           style="${posStyle}"
                           draggable="true"
                           data-drag-chk="${esc(blk.id)}"

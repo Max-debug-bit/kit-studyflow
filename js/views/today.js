@@ -12,6 +12,8 @@ import {
   WEEKDAYS_DE,
   parseDateStr,
   compareIds,
+  DEFAULT_TODAY_ORDER,
+  normalizeTodayOrder,
   escapeHtml as esc
 } from '../store.js';
 import {
@@ -58,6 +60,21 @@ let selectedTimerMode = 'countdown';
 let selectedTimerKind = 'l';
 let selectedTimerMin = 45;
 let activeTimerTick = null;
+let layoutEditMode = false;
+
+const TODAY_SECTION_LABELS = {
+  ring: 'Tagesring',
+  checklist: 'Heutige Aufgaben',
+  anki: 'Anki heute & Details',
+  lectures: 'Heutige Vorlesungen',
+  autopilot: 'Nacharbeit erkannt',
+  live_quote: 'Live-Wachzeit-Quote',
+  entry: 'Neuer Zeit-Eintrag',
+  caffeine: 'Koffein',
+  wake: 'Aufwachen & Einschlafen',
+  recent: 'Letzte Einträge',
+  timer: 'Fokus-Timer'
+};
 
 function fmtHMS(totalSec) {
   const s = Math.max(0, Math.floor(totalSec));
@@ -165,39 +182,50 @@ export function renderTodayView(root, ctx) {
     : [];
 
   const timerProj = timerStatus ? renderTimerProjectionSVG(live, timerStatus) : null;
+  const todayOrder = normalizeTodayOrder(store.state.ui?.todayOrder);
+  const liveOpen = ui.d_live !== false;
 
-  root.innerHTML = `
-    <div class="page-header">
-      <div>
-        <h1 class="page-title">${fmtDateDE(today)}</h1>
-        <div class="small muted">${dayNote ? esc(dayNote) : 'Keine Live-Vorlesungen'} · Ziel ${fmtMin(goal)} · <span title="${esc(load7.hint)}">7T: ${load7.total7Hours.toFixed(1)} h (${load7.label})</span></div>
-      </div>
-      <div class="row">
-        <button class="btn btn-sm" id="btn-goto-week">${icon('calendar', 14)} Wochenplan</button>
-        <button class="btn btn-sm btn-primary" id="btn-goto-planner">${icon('spark', 14)} KI-Planer</button>
-      </div>
-    </div>
-
-    <div class="stack">
-      ${!live.hasWake ? `
-        <div class="checkin-bar">
-          <div class="row" style="gap:8px;">
-            <span class="small" style="font-weight:640;">${icon('sun', 14)} Morgen-Check-in</span>
-            <input type="time" id="ci-wake" class="input mono" style="width:104px;padding:5px 8px;" value="${toTimeStr(now)}" />
-            <button class="btn btn-xs" id="ci-now">Jetzt</button>
-          </div>
-          <div class="row" style="gap:8px;">
-            <div class="segmented">
-              <button type="button" data-ci-em="reset" class="${(store.state.ai.energyMode || 'normal') === 'reset' ? 'active' : ''}">Reset</button>
-              <button type="button" data-ci-em="normal" class="${(store.state.ai.energyMode || 'normal') === 'normal' ? 'active' : ''}">Normal</button>
-              <button type="button" data-ci-em="fokus" class="${(store.state.ai.energyMode || 'normal') === 'fokus' ? 'active' : ''}">Fokus</button>
-            </div>
-            <button class="btn btn-primary btn-sm" id="ci-start">Tag starten</button>
+  const sections = {
+    ring: `
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title">${icon('target', 15)} Tagesring</h2>
+          <div class="row" style="gap:6px;">
+            <button class="btn btn-xs ${isRest ? 'btn-primary' : ''}" id="btn-toggle-rest" title="Schützt deine Serie an Ruhe- oder Reset-Tagen">${isRest ? 'Ruhetag aktiv' : 'Ruhetag'}</button>
+            ${day.learnTotal >= goal ? '<span class="pill gold">Ziel erreicht</span>' : `<span class="pill learn">${pct} %</span>`}
           </div>
         </div>
-      ` : ''}
+        <div class="hero-grid">
+          <div class="ring-wrap">
+            ${renderDailyRingSVG(day.learnTotal, goal)}
+            <div class="ring-center">
+              <div class="ring-value" style="${day.learnTotal >= goal ? 'color:var(--gold)' : ''}">${fmtMin(day.learnTotal)}</div>
+              <div class="ring-sub">von ${fmtMin(goal)}</div>
+            </div>
+          </div>
+          <div class="kpi-grid">
+            <div class="kpi-box">
+              <div class="kpi-label">Serie</div>
+              <div class="kpi-val gold">${streaks.current} ${streaks.current === 1 ? 'Tag' : 'Tage'}</div>
+            </div>
+            <div class="kpi-box">
+              <div class="kpi-label">Davon Anki</div>
+              <div class="kpi-val anki">${fmtMin(day.a)}</div>
+            </div>
+            <div class="kpi-box">
+              <div class="kpi-label">Vorlesung / Prod.</div>
+              <div class="kpi-val prod">${fmtMin(day.p)}</div>
+            </div>
+            <div class="kpi-box">
+              <div class="kpi-label">Zusammen</div>
+              <div class="kpi-val both">${fmtMin(day.total)}</div>
+            </div>
+          </div>
+        </div>
+      </section>
+    `,
 
-      <!-- HERO 1: HEUTE CHECKLISTE (Das wichtigste Feature!) -->
+    checklist: `
       <section class="checklist-section">
         <div class="day-divider is-today" style="padding-top:0;">
           <div class="day-divider-left">
@@ -221,36 +249,6 @@ export function renderTodayView(root, ctx) {
             <button class="btn btn-xs btn-primary" id="btn-rollover">Auf heute schieben</button>
           </div>
         ` : ''}
-
-        <!-- Dynamic Daily Anki Check-off Row (partial progress OK — user decides when done for today!) -->
-        <div class="check-item ${ankiDoneToday ? 'done' : ''}" style="margin-bottom:8px;background:var(--bg-soft);border-color:${ankiDoneToday ? 'rgba(16,185,129,0.3)' : 'rgba(244,114,182,0.28)'};">
-          <div class="check-item-main" id="anki-row-toggle" title="Anki für heute abhaken (auch wenn noch Karten übrig sind)">
-            <span class="check-box">${ankiDoneToday ? icon('check', 12) : ''}</span>
-            <div style="min-width:0;flex:1;">
-              <div class="row" style="gap:6px;">
-                <span class="pill anki">Anki heute</span>
-                <span class="check-text" style="font-size:0.88rem;">
-                  ${ankiDoneToday
-                    ? `Für heute erledigt${day.a > 0 ? ` (${fmtMin(day.a)} geloggt)` : ''}${anki.totalDue > 0 ? ` · ${anki.totalDue} Karten für später` : ''}`
-                    : anki.totalDue > 0
-                      ? `${anki.totalDue} fällige Karten (alle ~${anki.estMinutes} min · Teilpensum ok)`
-                      : (ankiSyncedToday ? '0 fällige Karten' : `Noch kein Sync heute (Puffer ~${minDailyAnki} min)`)}
-                </span>
-              </div>
-              <div class="xs muted mono" style="margin-top:3px;">
-                <span class="anki-dot blue"></span>${anki.totalNew} · <span class="anki-dot red"></span>${anki.totalLearn} · <span class="anki-dot green"></span>${anki.totalReview}
-                ${day.a > 0 ? ` · heute geloggt: ${fmtMin(day.a)}` : ''}
-                ${anki.lastSyncAt ? ` · Sync ${toTimeStr(new Date(anki.lastSyncAt))}` : ''}
-              </div>
-            </div>
-          </div>
-          <div class="check-actions">
-            <button class="btn btn-xs desktop-only" id="btn-anki-row-sync" title="AnkiConnect jetzt abfragen">${icon('refresh', 12)} Sync</button>
-            <button class="btn btn-xs btn-ghost mobile-only" id="btn-anki-mobile-hint" title="AnkiConnect läuft am Laptop">Laptop-Sync</button>
-            <button class="btn btn-xs" id="btn-anki-row-log" title="Zwischenzeit loggen (ohne für heute abzuhaken)">+ Zeit</button>
-            <button class="btn btn-xs btn-ghost" id="btn-anki-open-details" title="Anki-Stapel & manuelle Eingabe öffnen">${icon('layers', 12)}</button>
-          </div>
-        </div>
 
         <div class="check-list">
           ${todayItems.map((it) => {
@@ -282,7 +280,7 @@ export function renderTodayView(root, ctx) {
           `;
           }).join('') || `
             <div class="small muted" style="padding:10px 4px;">
-              Noch keine Punkte für heute. Füge unten schnell Aufgaben hinzu, importiere deinen Text-Plan unter <strong>Wochenplan</strong> oder lass <strong>KI-Planer</strong> deine Woche bauen.
+              Noch keine Punkte für heute. Füge unten schnell Aufgaben hinzu, plane im <strong>Wochenplan</strong> oder nutze <strong>KI-Planer</strong>.
             </div>
           `}
         </div>
@@ -335,71 +333,40 @@ export function renderTodayView(root, ctx) {
           </div>
         ` : ''}
       </section>
+    `,
 
-      ${autopilot.length ? `
-        <section class="card" style="padding:12px 16px;">
-          <div class="row-between" style="margin-bottom:8px;">
-            <span class="small" style="font-weight:620;">${icon('refresh', 14)} Nacharbeit erkannt (${autopilot.length})</span>
-            ${autopilot.length > 1 ? '<button class="btn btn-xs btn-primary" id="btn-ap-all">Alle in Rückstand</button>' : ''}
-          </div>
-          <div class="entry-list">
-            ${autopilot.map((s, idx) => `
-              <div class="entry-row" style="padding:7px 10px;">
-                <div>
-                  <div class="small" style="font-weight:560;">${esc(s.title)}</div>
-                  <div class="xs soft">${esc(s.reason)} · ~${fmtMin(s.estMin)}</div>
-                </div>
-                <div class="row" style="gap:5px;flex-wrap:nowrap;">
-                  <button class="btn btn-xs btn-primary" data-ap-accept="${idx}">+ Rückstand</button>
-                  <button class="btn btn-xs btn-ghost" data-ap-dismiss="${esc(s.uid)}" title="Ignorieren">${icon('x', 13)}</button>
-                </div>
+    anki: `
+      <section class="card ${ui.d_anki_card ? '' : 'collapsed'}" data-collapse="d_anki_card" id="anki-detail-card" style="padding:12px 14px;">
+        <div class="check-item ${ankiDoneToday ? 'done' : ''}" style="background:var(--bg-soft);border-color:${ankiDoneToday ? 'rgba(16,185,129,0.3)' : 'rgba(244,114,182,0.28)'};">
+          <div class="check-item-main" id="anki-row-toggle" title="Anki für heute abhaken (auch wenn noch Karten übrig sind)">
+            <span class="check-box">${ankiDoneToday ? icon('check', 12) : ''}</span>
+            <div style="min-width:0;flex:1;">
+              <div class="row" style="gap:6px;">
+                <span class="pill anki">Anki heute</span>
+                <span class="check-text" style="font-size:0.88rem;">
+                  ${ankiDoneToday
+                    ? `Für heute erledigt${day.a > 0 ? ` (${fmtMin(day.a)} geloggt)` : ''}${anki.totalDue > 0 ? ` · ${anki.totalDue} Karten für später` : ''}`
+                    : anki.totalDue > 0
+                      ? `${anki.totalDue} fällige Karten (alle ~${anki.estMinutes} min · Teilpensum ok)`
+                      : (ankiSyncedToday ? '0 fällige Karten' : `Noch kein Sync heute (Puffer ~${minDailyAnki} min)`)}
+                </span>
               </div>
-            `).join('')}
-          </div>
-        </section>
-      ` : ''}
-
-      <!-- HERO 2: HEUTIGE VORLESUNGEN (Auto -> Vorlesung / Produktiv) & ANKI -->
-      <div class="grid-2">
-        <section class="card">
-          <div class="card-header">
-            <h2 class="card-title">${icon('building', 15)} Heutige Vorlesungen</h2>
-            ${attendedMin > 0 ? `<span class="pill prod">${attendedLectures.length} besucht · ${fmtMin(attendedMin)}</span>` : '<span class="pill">0 min gebucht</span>'}
-          </div>
-          ${todayLectures.length ? `
-            <div class="entry-list">
-              ${todayLectures.map((l) => `
-                <div class="lecture-row ${l.mode === 'video' ? 'video-mode' : ''} ${l.cancelled || l.override === 'skipped' ? 'skipped' : ''}">
-                  <div>
-                    <div style="font-weight:600;font-size:0.88rem;" class="${l.cancelled ? 'strike' : ''}">${esc(l.shortName)}</div>
-                    <div class="xs muted mono">${l.start}–${l.end} · ${l.durationMin} min${l.cancelled ? ' · Fällt aus' : l.mode === 'video' ? ' · Video-Regel' : l.typeOverride === 'exercise' ? ' · Übung' : ''}${l.location ? ` · ${esc(l.location)}` : ''}</div>
-                  </div>
-                  <div class="row" style="gap:5px;flex-wrap:nowrap;">
-                    ${!l.cancelled ? `
-                      <button class="btn btn-xs ${l.attended ? 'btn-primary' : ''}" data-lec-att="${esc(l.uid)}" data-next="${l.attended ? 'skipped' : 'attended'}">
-                        ${l.attended ? `${icon('check', 12)} Besucht` : 'Als besucht'}
-                      </button>
-                    ` : '<span class="pill danger">Fällt aus</span>'}
-                  </div>
-                </div>
-              `).join('')}
+              <div class="xs muted mono" style="margin-top:3px;">
+                <span class="anki-dot blue"></span>${anki.totalNew} · <span class="anki-dot red"></span>${anki.totalLearn} · <span class="anki-dot green"></span>${anki.totalReview}
+                ${day.a > 0 ? ` · heute geloggt: ${fmtMin(day.a)}` : ''}
+                ${anki.lastSyncAt ? ` · Sync ${toTimeStr(new Date(anki.lastSyncAt))}` : ''}
+              </div>
             </div>
-            <div class="xs soft" style="margin-top:8px;">
-              Besuchte Live-Vorlesungen werden automatisch als <strong>Vorlesung / Produktiv</strong> gezählt.
-            </div>
-          ` : `
-            <div class="small muted">Heute keine Termine im Stundenplan. ${!store.state.icsRaw ? 'Lade deine .ics-Datei unter Wochenplan oder Einstellungen.' : ''}</div>
-          `}
-        </section>
-
-        <!-- Anki Quick-Card (Standardmäßig eingeklappt; per Hero-Zeile oder Klick aufklappbar) -->
-        <section class="card ${ui.d_anki_card ? '' : 'collapsed'}" data-collapse="d_anki_card" id="anki-detail-card">
-          <button class="collapsible-header" data-toggle="d_anki_card">
-            <h2 class="card-title">${icon('layers', 15)} Anki-Details <span class="pill anki">${anki.totalDue} Karten · ~${anki.estMinutes} min</span></h2>
-            <span class="chevron">${icon('chevron', 16)}</span>
-          </button>
-          <div class="collapsible-body">
-            ${ui.d_anki_card ? `
+          </div>
+          <div class="check-actions">
+            <button class="btn btn-xs desktop-only" id="btn-anki-row-sync" title="AnkiConnect jetzt abfragen">${icon('refresh', 12)} Sync</button>
+            <button class="btn btn-xs btn-ghost mobile-only" id="btn-anki-mobile-hint" title="AnkiConnect läuft am Laptop">Laptop-Sync</button>
+            <button class="btn btn-xs" id="btn-anki-row-log" title="Zwischenzeit loggen (ohne für heute abzuhaken)">+ Zeit</button>
+            <button class="btn btn-xs btn-ghost" id="btn-anki-open-details" title="Anki-Stapel & manuelle Eingabe auf-/zuklappen">${icon('layers', 12)} ${ui.d_anki_card ? '▾' : '▸'}</button>
+          </div>
+        </div>
+        <div class="collapsible-body" style="margin-top:${ui.d_anki_card ? '12px' : '0'};">
+          ${ui.d_anki_card ? `
             <div class="row-between" style="margin-bottom:10px;">
               <div class="row xs mono" style="gap:10px;">
                 <span><span class="anki-dot blue"></span>Neu: ${anki.totalNew}</span>
@@ -478,99 +445,130 @@ export function renderTodayView(root, ctx) {
               </div>
               <button class="btn btn-sm" id="btn-anki-manual-save">OK</button>
             </div>
-            ` : ''}
-          </div>
-        </section>
-      </div>
+          ` : ''}
+        </div>
+      </section>
+    `,
 
-      <!-- 3. Fokus-Tracker: Tagesring & Live-Quote -->
-      <div class="grid-2">
-        <section class="card">
-          <div class="card-header">
-            <h2 class="card-title">${icon('target', 15)} Tagesring</h2>
-            <div class="row" style="gap:6px;">
-              <button class="btn btn-xs ${isRest ? 'btn-primary' : ''}" id="btn-toggle-rest" title="Schützt deine Serie an Ruhe- oder Reset-Tagen">${isRest ? 'Ruhetag aktiv' : 'Ruhetag'}</button>
-              ${day.learnTotal >= goal ? '<span class="pill gold">Ziel erreicht</span>' : `<span class="pill learn">${pct} %</span>`}
-            </div>
-          </div>
-          <div class="hero-grid">
-            <div class="ring-wrap">
-              ${renderDailyRingSVG(day.learnTotal, goal)}
-              <div class="ring-center">
-                <div class="ring-value" style="${day.learnTotal >= goal ? 'color:var(--gold)' : ''}">${fmtMin(day.learnTotal)}</div>
-                <div class="ring-sub">von ${fmtMin(goal)}</div>
-              </div>
-            </div>
-            <div class="kpi-grid">
-              <div class="kpi-box">
-                <div class="kpi-label">Serie</div>
-                <div class="kpi-val gold">${streaks.current} ${streaks.current === 1 ? 'Tag' : 'Tage'}</div>
-              </div>
-              <div class="kpi-box">
-                <div class="kpi-label">Davon Anki</div>
-                <div class="kpi-val anki">${fmtMin(day.a)}</div>
-              </div>
-              <div class="kpi-box">
-                <div class="kpi-label">Vorlesung / Prod.</div>
-                <div class="kpi-val prod">${fmtMin(day.p)}</div>
-              </div>
-              <div class="kpi-box">
-                <div class="kpi-label">Zusammen</div>
-                <div class="kpi-val both">${fmtMin(day.total)}</div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <section class="card">
-          <div class="card-header">
-            <h2 class="card-title">${icon('clock', 15)} Live-Wachzeit-Quote</h2>
-            ${live.hasWake ? `<span class="pill kit" id="live-awake-badge">Wach: ${fmtMin(live.span.elapsedMin)}</span>` : '<span class="pill prod">Aufwachzeit fehlt</span>'}
-          </div>
-          <div id="live-quote-area">
-            ${live.hasWake ? `
-              <div class="grid-3" style="margin-bottom:10px;">
-                <div class="kpi-box">
-                  <div class="kpi-label">Lernen</div>
-                  <div class="kpi-val learn" id="lq-learn">${live.learnPct.toFixed(1)} %</div>
-                  <div class="xs muted">Prognose: ${live.endLearnPct.toFixed(1)} %</div>
+    lectures: `
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title">${icon('building', 15)} Heutige Vorlesungen</h2>
+          ${attendedMin > 0 ? `<span class="pill prod">${attendedLectures.length} besucht · ${fmtMin(attendedMin)}</span>` : '<span class="pill">0 min gebucht</span>'}
+        </div>
+        ${todayLectures.length ? `
+          <div class="entry-list">
+            ${todayLectures.map((l) => `
+              <div class="lecture-row ${l.mode === 'video' ? 'video-mode' : ''} ${l.cancelled || l.override === 'skipped' ? 'skipped' : ''}">
+                <div>
+                  <div style="font-weight:600;font-size:0.88rem;" class="${l.cancelled ? 'strike' : ''}">${esc(l.shortName)}</div>
+                  <div class="xs muted mono">${l.start}–${l.end} · ${l.durationMin} min${l.cancelled ? ' · Fällt aus' : l.mode === 'video' ? ' · Video-Regel' : l.typeOverride === 'exercise' ? ' · Übung' : ''}${l.hasSlotRule ? ' · Slot-Regel' : ''}${l.location ? ` · ${esc(l.location)}` : ''}</div>
                 </div>
-                <div class="kpi-box">
-                  <div class="kpi-label">Vorlesung</div>
-                  <div class="kpi-val prod" id="lq-prod">${live.prodPct.toFixed(1)} %</div>
-                  <div class="xs muted">Prognose: ${live.endProdPct.toFixed(1)} %</div>
-                </div>
-                <div class="kpi-box">
-                  <div class="kpi-label">Zusammen</div>
-                  <div class="kpi-val both" id="lq-both">${live.bothPct.toFixed(1)} %</div>
-                  <div class="xs muted">bis ${live.span.sleepStr}: ${live.endBothPct.toFixed(1)} %</div>
+                <div class="row" style="gap:5px;flex-wrap:nowrap;">
+                  ${!l.cancelled ? `
+                    <button class="btn btn-xs ${l.attended ? 'btn-primary' : ''}" data-lec-att="${esc(l.uid)}" data-next="${l.attended ? 'skipped' : 'attended'}">
+                      ${l.attended ? `${icon('check', 12)} Besucht` : 'Als besucht'}
+                    </button>
+                  ` : '<span class="pill danger">Fällt aus</span>'}
                 </div>
               </div>
-              <div class="xs muted" style="margin-bottom:4px;">Tages-Zeitachse (${live.span.wakeStr}–${live.span.sleepStr}):</div>
-              <div class="chart-box" style="margin-bottom:8px;">${renderDayTimelineSVG({ span: live.span, lectures: todayLectures, entries: todayEntries, caffeine: caf.todayItems })}</div>
-              <div class="xs muted" style="margin-bottom:4px;">Rest des Tages (Prognose):</div>
-              <div class="chart-box">${renderRestOfDaySVG(live)}</div>
-              <div class="legend" style="margin-top:4px;">
-                <span class="legend-item"><span class="legend-dot" style="background:var(--both)"></span>Zusammen</span>
-                <span class="legend-item"><span class="legend-dot" style="background:var(--learn)"></span>Lernen</span>
-                <span class="legend-item"><span class="legend-dot" style="background:var(--anki)"></span>Anki</span>
-                <span class="legend-item"><span class="legend-dot" style="background:var(--prod)"></span>Vorlesung</span>
-                <span class="legend-item"><span class="legend-dot" style="background:var(--caf)"></span>Koffein</span>
-              </div>
-            ` : `
-              <p class="small muted" style="margin:4px 0 12px;">
-                Trage deine heutige Aufwachzeit ein, um deine Live-Quote und die Rest-des-Tages-Kurve zu berechnen.
-              </p>
-              <div class="row">
-                <input type="time" id="quick-wake-input" class="input mono" style="max-width:140px;" value="08:30" />
-                <button class="btn btn-primary btn-sm" id="quick-wake-save">Speichern</button>
-              </div>
-            `}
+            `).join('')}
           </div>
-        </section>
-      </div>
+          <div class="xs soft" style="margin-top:8px;">
+            Besuchte Live-Vorlesungen werden automatisch als <strong>Vorlesung / Produktiv</strong> gezählt.
+          </div>
+        ` : `
+          <div class="small muted">Heute keine Termine im Stundenplan. ${!store.state.icsRaw ? 'Lade deine .ics-Datei unter Wochenplan oder Einstellungen.' : ''}</div>
+        `}
+      </section>
+    `,
 
-      <!-- 4. Neuer Fokus-Eintrag (standardmäßig zugeklappt) -->
+    autopilot: autopilot.length ? `
+      <section class="card" style="padding:12px 16px;">
+        <div class="row-between" style="margin-bottom:8px;">
+          <span class="small" style="font-weight:620;">${icon('refresh', 14)} Nacharbeit erkannt (${autopilot.length})</span>
+          ${autopilot.length > 1 ? '<button class="btn btn-xs btn-primary" id="btn-ap-all">Alle in Rückstand</button>' : ''}
+        </div>
+        <div class="entry-list">
+          ${autopilot.map((s, idx) => `
+            <div class="entry-row" style="padding:7px 10px;">
+              <div>
+                <div class="small" style="font-weight:560;">${esc(s.title)}</div>
+                <div class="xs soft">${esc(s.reason)} · ~${fmtMin(s.estMin)}</div>
+              </div>
+              <div class="row" style="gap:5px;flex-wrap:nowrap;">
+                <button class="btn btn-xs btn-primary" data-ap-accept="${idx}">+ Rückstand</button>
+                <button class="btn btn-xs btn-ghost" data-ap-dismiss="${esc(s.uid)}" title="Ignorieren">${icon('x', 13)}</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </section>
+    ` : (layoutEditMode ? `
+      <section class="card" style="padding:10px 14px;opacity:0.7;">
+        <div class="xs muted">${icon('refresh', 13)} Nacharbeit erkannt (erscheint automatisch nach beendeten Vorlesungen)</div>
+      </section>
+    ` : ''),
+
+    live_quote: `
+      <section class="card ${liveOpen ? '' : 'collapsed'}" data-collapse="d_live">
+        <button class="collapsible-header" data-toggle="d_live">
+          <h2 class="card-title">
+            ${icon('clock', 15)} Live-Wachzeit-Quote
+            ${live.hasWake
+              ? `<span class="pill kit" id="live-awake-badge">Wach: ${fmtMin(live.span.elapsedMin)}</span>`
+              : '<span class="pill prod">Aufwachzeit fehlt</span>'}
+          </h2>
+          <span class="chevron">${icon('chevron', 16)}</span>
+        </button>
+        <div class="collapsible-body">
+          ${liveOpen ? `
+            <div id="live-quote-area">
+              ${live.hasWake ? `
+                <div class="grid-3" style="margin-bottom:10px;">
+                  <div class="kpi-box">
+                    <div class="kpi-label">Lernen</div>
+                    <div class="kpi-val learn" id="lq-learn">${live.learnPct.toFixed(1)} %</div>
+                    <div class="xs muted">Prognose: ${live.endLearnPct.toFixed(1)} %</div>
+                  </div>
+                  <div class="kpi-box">
+                    <div class="kpi-label">Vorlesung</div>
+                    <div class="kpi-val prod" id="lq-prod">${live.prodPct.toFixed(1)} %</div>
+                    <div class="xs muted">Prognose: ${live.endProdPct.toFixed(1)} %</div>
+                  </div>
+                  <div class="kpi-box">
+                    <div class="kpi-label">Zusammen</div>
+                    <div class="kpi-val both" id="lq-both">${live.bothPct.toFixed(1)} %</div>
+                    <div class="xs muted">bis ${live.span.sleepStr}: ${live.endBothPct.toFixed(1)} %</div>
+                  </div>
+                </div>
+                <div class="xs muted" style="margin-bottom:4px;">Tages-Zeitachse (${live.span.wakeStr}–${live.span.sleepStr}):</div>
+                <div class="chart-box" style="margin-bottom:8px;">${renderDayTimelineSVG({ span: live.span, lectures: todayLectures, entries: todayEntries, caffeine: caf.todayItems })}</div>
+                <div class="xs muted" style="margin-bottom:4px;">Rest des Tages (Prognose):</div>
+                <div class="chart-box">${renderRestOfDaySVG(live)}</div>
+                <div class="legend" style="margin-top:4px;">
+                  <span class="legend-item"><span class="legend-dot" style="background:var(--both)"></span>Zusammen</span>
+                  <span class="legend-item"><span class="legend-dot" style="background:var(--learn)"></span>Lernen</span>
+                  <span class="legend-item"><span class="legend-dot" style="background:var(--anki)"></span>Anki</span>
+                  <span class="legend-item"><span class="legend-dot" style="background:var(--prod)"></span>Vorlesung</span>
+                  <span class="legend-item"><span class="legend-dot" style="background:var(--caf)"></span>Koffein</span>
+                </div>
+              ` : `
+                <p class="small muted" style="margin:4px 0 12px;">
+                  Trage deine heutige Aufwachzeit ein, um deine Live-Quote und die Rest-des-Tages-Kurve zu berechnen.
+                </p>
+                <div class="row">
+                  <input type="time" id="quick-wake-input" class="input mono" style="max-width:140px;" value="08:30" />
+                  <button class="btn btn-primary btn-sm" id="quick-wake-save">Speichern</button>
+                </div>
+              `}
+            </div>
+          ` : ''}
+        </div>
+      </section>
+    `,
+
+    entry: `
       <section class="card ${ui.d_entry_open ? '' : 'collapsed'}" data-collapse="d_entry_open">
         <button class="collapsible-header" data-toggle="d_entry_open">
           <h2 class="card-title">${icon('plus', 15)} Neuer Zeit-Eintrag</h2>
@@ -639,83 +637,85 @@ export function renderTodayView(root, ctx) {
           </form>
         </div>
       </section>
+    `,
 
-      <!-- 5. Koffein & Schlaf -->
-      <div class="grid-2">
-        <section class="card ${ui.d_caf ? '' : 'collapsed'}" data-collapse="d_caf">
-          <button class="collapsible-header" data-toggle="d_caf">
-            <h2 class="card-title">${icon('coffee', 15)} Koffein <span class="pill caf">${caf.todayMg} mg heute · ~${Math.round(caf.currentMg)} mg aktiv</span></h2>
-            <span class="chevron">${icon('chevron', 16)}</span>
-          </button>
-          <div class="collapsible-body">
-            ${ui.d_caf ? `
-            <div class="grid-3" style="margin-bottom:10px;">
-              <div class="kpi-box"><div class="kpi-label">Aktiv</div><div class="kpi-val caf">${Math.round(caf.currentMg)} mg</div></div>
-              <div class="kpi-box"><div class="kpi-label">Schlafzeit</div><div class="kpi-val">${Math.round(caf.sleepMg)} mg</div></div>
-              <div class="kpi-box"><div class="kpi-label">&lt; 50 mg ab</div><div class="kpi-val kit" style="font-size:0.9rem;">${esc(caf.under50Str)}</div></div>
-            </div>
-            <div class="chart-box" style="margin-bottom:10px;">${renderCaffeineCurveSVG(caf)}</div>
-            <form id="caf-form" class="field-grid" style="margin-bottom:10px;">
-              <div class="field"><label>Menge (mg)</label><input type="number" id="caf-mg" class="input mono" min="5" max="1000" value="100" required /></div>
-              <div class="field"><label>Uhrzeit</label><input type="time" id="caf-time" class="input mono" value="${toTimeStr(now)}" required /></div>
-              <div class="field"><label>Datum</label><input type="date" id="caf-date" class="input mono" value="${today}" max="${today}" required /></div>
-              <div class="field"><button type="submit" class="btn btn-primary btn-sm">Hinzufügen</button></div>
-            </form>
-            <div class="chip-row" style="margin-bottom:10px;">
-              <button type="button" class="chip" data-caf-preset="80">Espresso 80</button>
-              <button type="button" class="chip" data-caf-preset="100">Kaffee 100</button>
-              <button type="button" class="chip" data-caf-preset="160">Energy 160</button>
-              <button type="button" class="chip" data-caf-preset="50">Mate 50</button>
-            </div>
-            <details>
-              <summary class="xs muted" style="cursor:pointer;">Historie (${recentCaf.length})</summary>
-              <div class="entry-list" style="margin-top:8px;">
-                ${recentCaf.map((c) => `
-                  <div class="entry-row" style="padding:6px 10px;">
-                    <span class="small mono"><strong>${c.mg} mg</strong> · ${fmtDateShort(c.d)} ${esc(c.t)}</span>
-                    <button class="btn btn-xs btn-ghost" data-del-caf="${esc(c.id)}">${icon('x', 12)}</button>
-                  </div>
-                `).join('') || '<div class="xs muted">Keine Einträge.</div>'}
-              </div>
-            </details>
-            ` : ''}
+    caffeine: `
+      <section class="card ${ui.d_caf ? '' : 'collapsed'}" data-collapse="d_caf">
+        <button class="collapsible-header" data-toggle="d_caf">
+          <h2 class="card-title">${icon('coffee', 15)} Koffein <span class="pill caf">${caf.todayMg} mg heute · ~${Math.round(caf.currentMg)} mg aktiv</span></h2>
+          <span class="chevron">${icon('chevron', 16)}</span>
+        </button>
+        <div class="collapsible-body">
+          ${ui.d_caf ? `
+          <div class="grid-3" style="margin-bottom:10px;">
+            <div class="kpi-box"><div class="kpi-label">Aktiv</div><div class="kpi-val caf">${Math.round(caf.currentMg)} mg</div></div>
+            <div class="kpi-box"><div class="kpi-label">Schlafzeit</div><div class="kpi-val">${Math.round(caf.sleepMg)} mg</div></div>
+            <div class="kpi-box"><div class="kpi-label">&lt; 50 mg ab</div><div class="kpi-val kit" style="font-size:0.9rem;">${esc(caf.under50Str)}</div></div>
           </div>
-        </section>
-
-        <section class="card ${ui.d_wake ? '' : 'collapsed'}" data-collapse="d_wake">
-          <button class="collapsible-header" data-toggle="d_wake">
-            <h2 class="card-title">${icon('sun', 15)} Aufwachen & Einschlafen ${missingWakes > 0 ? `<span class="pill prod">${missingWakes} offen</span>` : '<span class="pill kit">Komplett</span>'}</h2>
-            <span class="chevron">${icon('chevron', 16)}</span>
-          </button>
-          <div class="collapsible-body">
-            ${ui.d_wake ? `
-            <form id="wake-form" class="field-grid" style="margin-bottom:12px;">
-              <div class="field"><label>Datum</label><input type="date" id="wk-date" class="input mono" value="${today}" max="${today}" required /></div>
-              <div class="field"><label>Aufwachen</label><input type="time" id="wk-wake" class="input mono" value="${store.state.w[today] || '08:30'}" /></div>
-              <div class="field"><label>Schlaf (Std. ${store.state.sl})</label><input type="time" id="wk-sleep" class="input mono" value="${store.state.sx[today] || ''}" /></div>
-              <div class="field"><button type="submit" class="btn btn-primary btn-sm">Speichern</button></div>
-            </form>
-            <details>
-              <summary class="xs muted" style="cursor:pointer;">Letzte 14 Tage</summary>
-              <div class="entry-list" style="margin-top:8px;">
-                ${wake14.map((row) => `
-                  <div class="entry-row" style="padding:6px 10px;">
-                    <span class="small">${fmtDateDE(row.d)}</span>
-                    <div class="row" style="gap:6px;">
-                      ${row.w ? `<span class="pill kit mono">${row.w}</span>` : '<span class="pill danger">Fehlt</span>'}
-                      <span class="pill mono">${row.sx || store.state.sl}</span>
-                      <button class="btn btn-xs btn-ghost" data-pick-wake="${row.d}">${icon('edit', 12)}</button>
-                    </div>
-                  </div>
-                `).join('')}
-              </div>
-            </details>
-            ` : ''}
+          <div class="chart-box" style="margin-bottom:10px;">${renderCaffeineCurveSVG(caf)}</div>
+          <form id="caf-form" class="field-grid" style="margin-bottom:10px;">
+            <div class="field"><label>Menge (mg)</label><input type="number" id="caf-mg" class="input mono" min="5" max="1000" value="100" required /></div>
+            <div class="field"><label>Uhrzeit</label><input type="time" id="caf-time" class="input mono" value="${toTimeStr(now)}" required /></div>
+            <div class="field"><label>Datum</label><input type="date" id="caf-date" class="input mono" value="${today}" max="${today}" required /></div>
+            <div class="field"><button type="submit" class="btn btn-primary btn-sm">Hinzufügen</button></div>
+          </form>
+          <div class="chip-row" style="margin-bottom:10px;">
+            <button type="button" class="chip" data-caf-preset="80">Espresso 80</button>
+            <button type="button" class="chip" data-caf-preset="100">Kaffee 100</button>
+            <button type="button" class="chip" data-caf-preset="160">Energy 160</button>
+            <button type="button" class="chip" data-caf-preset="50">Mate 50</button>
           </div>
-        </section>
-      </div>
+          <details>
+            <summary class="xs muted" style="cursor:pointer;">Historie (${recentCaf.length})</summary>
+            <div class="entry-list" style="margin-top:8px;">
+              ${recentCaf.map((c) => `
+                <div class="entry-row" style="padding:6px 10px;">
+                  <span class="small mono"><strong>${c.mg} mg</strong> · ${fmtDateShort(c.d)} ${esc(c.t)}</span>
+                  <button class="btn btn-xs btn-ghost" data-del-caf="${esc(c.id)}">${icon('x', 12)}</button>
+                </div>
+              `).join('') || '<div class="xs muted">Keine Einträge.</div>'}
+            </div>
+          </details>
+          ` : ''}
+        </div>
+      </section>
+    `,
 
-      <!-- 6. Letzte Einträge -->
+    wake: `
+      <section class="card ${ui.d_wake ? '' : 'collapsed'}" data-collapse="d_wake">
+        <button class="collapsible-header" data-toggle="d_wake">
+          <h2 class="card-title">${icon('sun', 15)} Aufwachen & Einschlafen ${missingWakes > 0 ? `<span class="pill prod">${missingWakes} offen</span>` : '<span class="pill kit">Komplett</span>'}</h2>
+          <span class="chevron">${icon('chevron', 16)}</span>
+        </button>
+        <div class="collapsible-body">
+          ${ui.d_wake ? `
+          <form id="wake-form" class="field-grid" style="margin-bottom:12px;">
+            <div class="field"><label>Datum</label><input type="date" id="wk-date" class="input mono" value="${today}" max="${today}" required /></div>
+            <div class="field"><label>Aufwachen</label><input type="time" id="wk-wake" class="input mono" value="${store.state.w[today] || '08:30'}" /></div>
+            <div class="field"><label>Schlaf (Std. ${store.state.sl})</label><input type="time" id="wk-sleep" class="input mono" value="${store.state.sx[today] || ''}" /></div>
+            <div class="field"><button type="submit" class="btn btn-primary btn-sm">Speichern</button></div>
+          </form>
+          <details>
+            <summary class="xs muted" style="cursor:pointer;">Letzte 14 Tage</summary>
+            <div class="entry-list" style="margin-top:8px;">
+              ${wake14.map((row) => `
+                <div class="entry-row" style="padding:6px 10px;">
+                  <span class="small">${fmtDateDE(row.d)}</span>
+                  <div class="row" style="gap:6px;">
+                    ${row.w ? `<span class="pill kit mono">${row.w}</span>` : '<span class="pill danger">Fehlt</span>'}
+                    <span class="pill mono">${row.sx || store.state.sl}</span>
+                    <button class="btn btn-xs btn-ghost" data-pick-wake="${row.d}">${icon('edit', 12)}</button>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          </details>
+          ` : ''}
+        </div>
+      </section>
+    `,
+
+    recent: `
       <section class="card ${ui.d_ent ? '' : 'collapsed'}" data-collapse="d_ent">
         <button class="collapsible-header" data-toggle="d_ent">
           <h2 class="card-title">${icon('activity', 15)} Letzte Einträge (${recentEntriesCount})</h2>
@@ -752,8 +752,9 @@ export function renderTodayView(root, ctx) {
           ` : ''}
         </div>
       </section>
+    `,
 
-      <!-- 7. Timer (ganz unten, klappt automatisch auf wenn aktiv) -->
+    timer: `
       <section class="card ${ui.tdt ? '' : 'collapsed'}" data-collapse="tdt" id="timer-card">
         <button class="collapsible-header" data-toggle="tdt">
           <h2 class="card-title">${icon('clock', 15)} Fokus-Timer ${timerStatus ? '<span class="pill gold">AKTIV</span>' : ''}</h2>
@@ -802,8 +803,143 @@ export function renderTodayView(root, ctx) {
           `}
         </div>
       </section>
+    `
+  };
+
+  const orderedHtml = todayOrder.map((key, idx) => {
+    const html = sections[key];
+    if (!html) return '';
+    if (!layoutEditMode) return `<div class="today-mod-wrap" data-today-mod="${key}">${html}</div>`;
+    return `
+      <div class="today-mod-wrap is-editing" draggable="true" data-today-mod="${key}">
+        <div class="today-mod-bar">
+          <span class="xs mono" style="font-weight:650;">${idx + 1}. ${esc(TODAY_SECTION_LABELS[key] || key)}</span>
+          <div class="row" style="gap:4px;">
+            <button type="button" class="btn btn-xs" data-mod-move="${key}" data-dir="-1" ${idx === 0 ? 'disabled' : ''} title="Nach oben">${icon('arrowUp', 12)}</button>
+            <button type="button" class="btn btn-xs" data-mod-move="${key}" data-dir="1" ${idx === todayOrder.length - 1 ? 'disabled' : ''} title="Nach unten">${icon('arrowDown', 12)}</button>
+          </div>
+        </div>
+        ${html}
+      </div>
+    `;
+  }).join('');
+
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">${fmtDateDE(today)}</h1>
+        <div class="small muted">${dayNote ? esc(dayNote) : 'Keine Live-Vorlesungen'} · Ziel ${fmtMin(goal)} · <span title="${esc(load7.hint)}">7T: ${load7.total7Hours.toFixed(1)} h (${load7.label})</span></div>
+      </div>
+      <div class="row" style="gap:6px;">
+        <button class="btn btn-sm ${layoutEditMode ? 'btn-primary' : ''}" id="btn-today-layout" title="Boxen-Reihenfolge auf Heute anpassen">${icon('sliders', 14)} ${layoutEditMode ? 'Fertig' : 'Layout'}</button>
+        <button class="btn btn-sm" id="btn-goto-week">${icon('calendar', 14)} Wochenplan</button>
+        <button class="btn btn-sm btn-primary" id="btn-goto-planner">${icon('spark', 14)} KI-Planer</button>
+      </div>
+    </div>
+
+    <div class="stack" id="today-sections-stack">
+      ${layoutEditMode ? `
+        <div class="banner info" style="margin-bottom:0;">
+          <span><strong>Layout-Modus aktiv:</strong> Sortiere deine Boxen mit <strong>↑ / ↓</strong> (am Desktop auch per Ziehen).</span>
+          <div class="row" style="gap:6px;">
+            <button type="button" class="btn btn-xs" id="btn-today-layout-reset">Standard</button>
+            <button type="button" class="btn btn-xs btn-primary" id="btn-today-layout-done">Fertig</button>
+          </div>
+        </div>
+      ` : ''}
+
+      ${!live.hasWake ? `
+        <div class="checkin-bar">
+          <div class="row" style="gap:8px;">
+            <span class="small" style="font-weight:640;">${icon('sun', 14)} Morgen-Check-in</span>
+            <input type="time" id="ci-wake" class="input mono" style="width:104px;padding:5px 8px;" value="${toTimeStr(now)}" />
+            <button class="btn btn-xs" id="ci-now">Jetzt</button>
+          </div>
+          <div class="row" style="gap:8px;">
+            <div class="segmented">
+              <button type="button" data-ci-em="reset" class="${(store.state.ai.energyMode || 'normal') === 'reset' ? 'active' : ''}">Reset</button>
+              <button type="button" data-ci-em="normal" class="${(store.state.ai.energyMode || 'normal') === 'normal' ? 'active' : ''}">Normal</button>
+              <button type="button" data-ci-em="fokus" class="${(store.state.ai.energyMode || 'normal') === 'fokus' ? 'active' : ''}">Fokus</button>
+            </div>
+            <button class="btn btn-primary btn-sm" id="ci-start">Tag starten</button>
+          </div>
+        </div>
+      ` : ''}
+
+      ${orderedHtml}
     </div>
   `;
+
+  // ---------- Layout Reorder Controls ----------
+  root.querySelector('#btn-today-layout')?.addEventListener('click', () => {
+    layoutEditMode = !layoutEditMode;
+    renderTodayView(root, ctx);
+  });
+  root.querySelector('#btn-today-layout-done')?.addEventListener('click', () => {
+    layoutEditMode = false;
+    renderTodayView(root, ctx);
+  });
+  root.querySelector('#btn-today-layout-reset')?.addEventListener('click', () => {
+    store.state.ui.todayOrder = [...DEFAULT_TODAY_ORDER];
+    store.save({ skipSync: true, silent: true });
+    toast('Standard-Reihenfolge wiederhergestellt.', 'ok');
+    renderTodayView(root, ctx);
+  });
+  root.querySelectorAll('[data-mod-move]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.getAttribute('data-mod-move');
+      const dir = Number(btn.getAttribute('data-dir'));
+      const order = normalizeTodayOrder(store.state.ui.todayOrder);
+      const idx = order.indexOf(key);
+      const nextIdx = idx + dir;
+      if (idx < 0 || nextIdx < 0 || nextIdx >= order.length) return;
+      [order[idx], order[nextIdx]] = [order[nextIdx], order[idx]];
+      store.state.ui.todayOrder = order;
+      store.save({ skipSync: true, silent: true });
+      renderTodayView(root, ctx);
+    });
+  });
+  if (layoutEditMode) {
+    let draggedMod = null;
+    root.querySelectorAll('.today-mod-wrap.is-editing').forEach((wrap) => {
+      wrap.addEventListener('dragstart', (e) => {
+        draggedMod = wrap.getAttribute('data-today-mod');
+        wrap.classList.add('dragging');
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', draggedMod);
+        }
+      });
+      wrap.addEventListener('dragend', () => {
+        wrap.classList.remove('dragging');
+        draggedMod = null;
+        root.querySelectorAll('.today-mod-wrap.drag-over').forEach((w) => w.classList.remove('drag-over'));
+      });
+      wrap.addEventListener('dragover', (e) => {
+        if (!draggedMod || draggedMod === wrap.getAttribute('data-today-mod')) return;
+        e.preventDefault();
+        wrap.classList.add('drag-over');
+      });
+      wrap.addEventListener('dragleave', (e) => {
+        if (!wrap.contains(e.relatedTarget)) wrap.classList.remove('drag-over');
+      });
+      wrap.addEventListener('drop', (e) => {
+        e.preventDefault();
+        wrap.classList.remove('drag-over');
+        const targetMod = wrap.getAttribute('data-today-mod');
+        if (!draggedMod || !targetMod || draggedMod === targetMod) return;
+        const order = normalizeTodayOrder(store.state.ui.todayOrder);
+        const fromIdx = order.indexOf(draggedMod);
+        const toIdx = order.indexOf(targetMod);
+        if (fromIdx < 0 || toIdx < 0) return;
+        order.splice(fromIdx, 1);
+        order.splice(toIdx, 0, draggedMod);
+        store.state.ui.todayOrder = order;
+        store.save({ skipSync: true, silent: true });
+        renderTodayView(root, ctx);
+      });
+    });
+  }
 
   // ---------- Event Binding ----------
   root.querySelector('#btn-goto-week')?.addEventListener('click', () => navigate('week'));
@@ -984,11 +1120,12 @@ export function renderTodayView(root, ctx) {
   });
 
   // Collapsibles (lazy cards render on expand so collapsed cards stay zero-cost!)
-  const lazyCollapseKeys = new Set(['d_anki_card', 'd_caf', 'd_wake', 'd_ent']);
+  const lazyCollapseKeys = new Set(['d_anki_card', 'd_live', 'd_caf', 'd_wake', 'd_ent']);
   root.querySelectorAll('[data-toggle]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const key = btn.getAttribute('data-toggle');
-      const nextOpen = !store.state.ui[key];
+      const curOpen = key === 'd_live' ? store.state.ui[key] !== false : Boolean(store.state.ui[key]);
+      const nextOpen = !curOpen;
       store.state.ui[key] = nextOpen;
       store.save({ skipSync: true, silent: true });
       if (nextOpen && lazyCollapseKeys.has(key)) {
@@ -1035,15 +1172,10 @@ export function renderTodayView(root, ctx) {
     toast('Sync am Laptop mit geöffnetem Anki — am Handy wird der Stand per Cloud-Sync übernommen (oder unter Anki-Details manuell eintragen).');
   });
   root.querySelector('#btn-anki-open-details')?.addEventListener('click', () => {
-    const wasClosed = !store.state.ui.d_anki_card;
-    store.state.ui.d_anki_card = true;
+    const nextOpen = !store.state.ui.d_anki_card;
+    store.state.ui.d_anki_card = nextOpen;
     store.save({ skipSync: true, silent: true });
-    if (wasClosed) renderTodayView(root, ctx);
-    const card = root.querySelector('#anki-detail-card');
-    if (card) {
-      card.classList.remove('collapsed');
-      card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    }
+    renderTodayView(root, ctx);
   });
   root.querySelector('#anki-row-toggle')?.addEventListener('click', () => {
     const nextDone = !ankiDoneToday;

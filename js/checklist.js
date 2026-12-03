@@ -683,6 +683,18 @@ export function getAutopilotSuggestions(nowDate = new Date()) {
           title: hwTitle
         });
       }
+      if (l.customFollowUpTitle && !handled[`${l.uid}_custom`]) {
+        const cTitle = `${l.customFollowUpTitle} (${wd}, ${fmtDateShort(dStr)})`;
+        suggestions.push({
+          uid: `${l.uid}_custom`,
+          d: dStr,
+          moduleId: l.moduleId || '',
+          kind: 'l',
+          estMin: l.customFollowUpMin || 60,
+          reason: `Slot-Trigger nach ${l.shortName} (${wd} ${l.start})`,
+          title: cTitle
+        });
+      }
     }
   }
   return suggestions;
@@ -925,6 +937,34 @@ export function getWeeklyExpectedWorkload(mondayStr, { catalog = null, estBasis 
           dismissed: Boolean(dismissedMap[originKey])
         });
       }
+
+      if (l.customFollowUpTitle) {
+        const originKey = `wk_${l.uid}_custom`;
+        const title = `${l.customFollowUpTitle} (${wd}, ${fmtDateShort(dStr)})`;
+        const fallbackMin = l.customFollowUpMin || 60;
+        const tInfo = buildTimeInfo(title, '', l.moduleId || '', fallbackMin);
+        const customMin = l.customFollowUpMin > 0 ? l.customFollowUpMin : tInfo.customMin;
+        const estMin = basis === 'custom' ? customMin : (tInfo.sampleCount > 0 ? tInfo.estMin : customMin);
+        const match = findScheduledMatch(originKey);
+        items.push({
+          originKey,
+          sourceType: 'custom_slot',
+          sourceDate: dStr,
+          sourceWd: wd,
+          title,
+          reason: `Slot-Regel · ${l.shortName} (${wd} ${l.start})`,
+          moduleId: l.moduleId || '',
+          kind: 'l',
+          ...tInfo,
+          customMin,
+          estMin,
+          status: match ? (match.done ? 'done' : 'scheduled') : 'open',
+          scheduledDate: match?.d || '',
+          scheduledTimeLabel: match?.timeLabel || '',
+          checklistId: match?.id || '',
+          dismissed: Boolean(dismissedMap[originKey])
+        });
+      }
     }
   }
 
@@ -1001,6 +1041,105 @@ export function scheduleWorkloadItemToDay(wlItem, targetDate, timeLabel = '') {
   });
 }
 
+// ---------- Recurring Per-Slot Rules (Different attendance & triggers for different weekly slots of the same subject) ----------
+
+export function getLectureSlotKey(moduleId, weekdayOrDate, startTime) {
+  if (!moduleId || !startTime) return '';
+  let wd;
+  if (typeof weekdayOrDate === 'number' && Number.isFinite(weekdayOrDate)) {
+    wd = weekdayOrDate;
+  } else if (typeof weekdayOrDate === 'string' && isValidIsoDate(weekdayOrDate)) {
+    wd = parseDateStr(weekdayOrDate).getDay();
+  } else {
+    return '';
+  }
+  return `${moduleId}_${wd}_${String(startTime).trim()}`;
+}
+
+export function getSlotRule(slotKey) {
+  if (!slotKey) return null;
+  return store.state.slotRules?.[slotKey] || null;
+}
+
+export function setSlotRule(slotKey, patch = {}) {
+  if (!slotKey) return null;
+  if (!store.state.slotRules) store.state.slotRules = {};
+  const clean = {
+    attendance: ['default', 'live', 'video', 'skip'].includes(patch.attendance) ? patch.attendance : 'default',
+    liveReviewMinutes: (patch.liveReviewMinutes === '' || patch.liveReviewMinutes === null || patch.liveReviewMinutes === undefined)
+      ? null
+      : Math.max(0, Number(patch.liveReviewMinutes) || 0),
+    videoStudyMinutes: (patch.videoStudyMinutes === '' || patch.videoStudyMinutes === null || patch.videoStudyMinutes === undefined)
+      ? null
+      : Math.max(0, Number(patch.videoStudyMinutes) || 0),
+    createsAnki: (patch.createsAnki === null || patch.createsAnki === undefined || patch.createsAnki === 'default')
+      ? null
+      : Boolean(patch.createsAnki === true || patch.createsAnki === 'yes'),
+    triggersHomework: (patch.triggersHomework === null || patch.triggersHomework === undefined || patch.triggersHomework === 'default')
+      ? null
+      : Boolean(patch.triggersHomework === true || patch.triggersHomework === 'yes'),
+    homeworkMode: patch.homeworkMode === 'submission' ? 'submission' : (patch.homeworkMode === 'understanding' ? 'understanding' : null),
+    customFollowUpTitle: String(patch.customFollowUpTitle || '').trim(),
+    customFollowUpMin: Math.max(0, Number(patch.customFollowUpMin) || 0),
+    updatedAt: Date.now()
+  };
+
+  const isAllDefault =
+    clean.attendance === 'default' &&
+    clean.liveReviewMinutes === null &&
+    clean.videoStudyMinutes === null &&
+    clean.createsAnki === null &&
+    clean.triggersHomework === null &&
+    !clean.customFollowUpTitle;
+
+  if (isAllDefault) {
+    delete store.state.slotRules[slotKey];
+  } else {
+    store.state.slotRules[slotKey] = clean;
+  }
+  store.touchMapKey('slotRules', slotKey);
+  syncRecentLecturesToProductive(toDateStr(), { save: false });
+  store.save({ undoLabel: 'Slot-Regel gespeichert' });
+  return isAllDefault ? null : clean;
+}
+
+export function deleteSlotRule(slotKey) {
+  if (!slotKey || !store.state.slotRules?.[slotKey]) return;
+  delete store.state.slotRules[slotKey];
+  store.touchMapKey('slotRules', slotKey);
+  syncRecentLecturesToProductive(toDateStr(), { save: false });
+  store.save({ undoLabel: 'Slot-Regel zurückgesetzt' });
+}
+
+export function getModuleRecurringSlots(moduleId, refDateStr = toDateStr()) {
+  if (!moduleId || !store.state.icsRaw) return [];
+  const start = addDays(refDateStr, -14);
+  const end = addDays(refDateStr, 28);
+  const events = expandIcsEventsInRange(store.state.icsRaw, start, end);
+  const bySlot = new Map();
+  for (const ev of events) {
+    if (ev.moduleId !== moduleId) continue;
+    const wd = parseDateStr(ev.d).getDay();
+    const slotKey = getLectureSlotKey(moduleId, wd, ev.start);
+    if (!slotKey || bySlot.has(slotKey)) continue;
+    bySlot.set(slotKey, {
+      slotKey,
+      moduleId,
+      weekday: wd,
+      weekdayLabel: WEEKDAYS_DE[wd],
+      start: ev.start,
+      end: ev.end,
+      location: ev.location || '',
+      rule: getSlotRule(slotKey)
+    });
+  }
+  // Sort Mon..Sun, then by start time
+  const monOrder = (wd) => (wd === 0 ? 7 : wd);
+  return Array.from(bySlot.values()).sort((a, b) => (
+    (monOrder(a.weekday) - monOrder(b.weekday)) || (a.start || '').localeCompare(b.start || '')
+  ));
+}
+
 // ---------- Per-Date Event Overrides (MKL VL <-> Übung <-> Fällt aus) & Automatic Lecture -> Vorlesung/Produktiv (p) ----------
 
 export function setEventOverride(uid, dStr, overrideType) {
@@ -1017,12 +1156,13 @@ export function setEventOverride(uid, dStr, overrideType) {
     store.touchMapKey('lectureAttendance', uid);
   }
   syncDayLecturesToProductive(dStr, { save: false });
-  store.save();
+  store.save({ undoLabel: 'Termin-Ausnahme' });
 }
 
 export function getDayLectures(dStr, nowDate = new Date()) {
   const todayStr = toDateStr(nowDate);
   const nowMin = nowDate.getHours() * 60 + nowDate.getMinutes();
+  const weekday = parseDateStr(dStr).getDay();
 
   const icsEvents = store.state.icsRaw ? expandIcsEventsInRange(store.state.icsRaw, dStr, dStr) : [];
   const customEvents = expandCustomEventsForDay(dStr);
@@ -1030,7 +1170,13 @@ export function getDayLectures(dStr, nowDate = new Date()) {
 
   return combined.map((ev) => {
     const rule = ev.moduleId ? store.state.modules[ev.moduleId] : null;
-    const baseMode = ev.isCustom ? 'live' : (rule?.attendance || 'live'); // 'live' | 'video' | 'skip'
+    const slotKey = !ev.isCustom && ev.moduleId ? getLectureSlotKey(ev.moduleId, weekday, ev.start) : '';
+    const slotRule = slotKey ? (store.state.slotRules?.[slotKey] || null) : null;
+    const baseMode = ev.isCustom
+      ? 'live'
+      : (slotRule?.attendance && slotRule.attendance !== 'default'
+          ? slotRule.attendance
+          : (rule?.attendance || 'live')); // 'live' | 'video' | 'skip'
     const typeOverride = store.state.eventOverrides?.[ev.uid] || null; // 'lecture' | 'exercise' | 'cancelled' | null
 
     const cancelled = typeOverride === 'cancelled' || baseMode === 'skip';
@@ -1064,7 +1210,7 @@ export function getDayLectures(dStr, nowDate = new Date()) {
       }
     }
 
-    // Review minutes needed after this specific occurrence
+    // Review minutes needed after this specific occurrence (Module -> Slot override -> Single-date override)
     let liveReviewMinutes = 0;
     let videoStudyMinutes = 0;
     let createsAnki = false;
@@ -1074,7 +1220,6 @@ export function getDayLectures(dStr, nowDate = new Date()) {
         videoStudyMinutes = 0;
         createsAnki = false;
       } else if (typeOverride === 'exercise') {
-        // Respect custom review, own exercise rule, or matching sibling (Ü) rule for the same module
         if (ev.isCustom) {
           liveReviewMinutes = ev.customLiveReviewMin || 0;
         } else if (rule && (rule.type === 'Ü' || rule.type === 'T')) {
@@ -1091,7 +1236,6 @@ export function getDayLectures(dStr, nowDate = new Date()) {
           createsAnki = Boolean(sibling?.createsAnki);
         }
       } else if (effectiveType === 'exercise') {
-        // Regular exercise module (e.g. HM I (Ü)): ALWAYS respect user-configured rule values!
         liveReviewMinutes = ev.isCustom ? (ev.customLiveReviewMin || 0) : (rule?.liveReviewMinutes ?? 0);
         videoStudyMinutes = ev.isCustom ? 0 : (rule?.videoStudyMinutes ?? 0);
         createsAnki = ev.isCustom ? false : Boolean(rule?.createsAnki);
@@ -1100,11 +1244,37 @@ export function getDayLectures(dStr, nowDate = new Date()) {
         videoStudyMinutes = ev.isCustom ? 0 : (rule?.videoStudyMinutes ?? rule?.studyMinutes ?? 110);
         createsAnki = ev.isCustom ? false : Boolean(rule?.createsAnki);
       }
+
+      // Layer 2: Apply recurring per-slot rule overrides (unless single-date typeOverride switched type to exercise)
+      if (slotRule && typeOverride !== 'exercise') {
+        if (slotRule.liveReviewMinutes !== null && slotRule.liveReviewMinutes !== undefined) {
+          liveReviewMinutes = Math.max(0, Number(slotRule.liveReviewMinutes) || 0);
+        }
+        if (slotRule.videoStudyMinutes !== null && slotRule.videoStudyMinutes !== undefined) {
+          videoStudyMinutes = Math.max(0, Number(slotRule.videoStudyMinutes) || 0);
+        }
+        if (slotRule.createsAnki !== null && slotRule.createsAnki !== undefined) {
+          createsAnki = Boolean(slotRule.createsAnki);
+        }
+      }
     }
+
+    const triggersHomework = !cancelled && (
+      slotRule && slotRule.triggersHomework !== null && slotRule.triggersHomework !== undefined
+        ? Boolean(slotRule.triggersHomework)
+        : Boolean(rule?.triggersHomework)
+    );
+    const homeworkMode = slotRule?.homeworkMode || rule?.homeworkMode || 'understanding';
+    const customFollowUpTitle = !cancelled && slotRule?.customFollowUpTitle ? String(slotRule.customFollowUpTitle).trim() : '';
+    const customFollowUpMin = customFollowUpTitle ? Math.max(0, Number(slotRule?.customFollowUpMin) || 60) : 0;
 
     return {
       ...ev,
       shortName: rule?.shortName || ev.shortName,
+      slotKey,
+      hasSlotRule: Boolean(slotRule),
+      slotRule,
+      weekday,
       mode,
       effectiveType,
       typeOverride,
@@ -1117,8 +1287,10 @@ export function getDayLectures(dStr, nowDate = new Date()) {
       videoStudyMinutes,
       studyMinutes: videoStudyMinutes,
       createsAnki,
-      triggersHomework: !cancelled && Boolean(rule?.triggersHomework),
-      homeworkMode: rule?.homeworkMode || 'understanding'
+      triggersHomework,
+      homeworkMode,
+      customFollowUpTitle,
+      customFollowUpMin
     };
   });
 }
@@ -1226,7 +1398,9 @@ export function getAttendedUniMinutesBySubject({ days = 0, todayStr = toDateStr(
 
   for (const ev of icsEvents) {
     const rule = ev.moduleId ? store.state.modules?.[ev.moduleId] : null;
-    const baseMode = rule?.attendance || 'live';
+    const slotKey = ev.moduleId ? getLectureSlotKey(ev.moduleId, ev.d, ev.start) : '';
+    const slotRule = slotKey ? store.state.slotRules?.[slotKey] : null;
+    const baseMode = (slotRule?.attendance && slotRule.attendance !== 'default') ? slotRule.attendance : (rule?.attendance || 'live');
     const typeOv = store.state.eventOverrides?.[ev.uid] || null;
     if (typeOv === 'cancelled' || baseMode === 'skip') continue;
 

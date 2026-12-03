@@ -22,7 +22,8 @@ import {
   parseTextChecklistPlan,
   getDayLectures,
   reconcileBacklogStatus,
-  estimateChecklistItemMinutes
+  estimateChecklistItemMinutes,
+  getChecklistForDay
 } from './checklist.js';
 
 export const AVAILABLE_MODELS = [
@@ -480,7 +481,12 @@ export function extractProposalFromReply(text) {
 }
 
 export function stripJsonBlock(text) {
-  return (text || '').replace(/```json[\s\S]*?```/gi, '').replace(/```\s*\{[\s\S]*?\}\s*```/gi, '').trim();
+  const cleaned = (text || '')
+    .replace(/```json[\s\S]*?```/gi, '')
+    .replace(/```\s*\{[\s\S]*?\}\s*```/gi, '')
+    .trim();
+  if (cleaned.startsWith('{') && cleaned.endsWith('}')) return '';
+  return cleaned;
 }
 
 export function buildAuditInstruction() {
@@ -971,4 +977,578 @@ export function applyProposalToWeek(proposal, { onAfterMutate = null } = {}) {
   if (typeof onAfterMutate === 'function') onAfterMutate();
   store.save();
   return { addedItems, addedReminders, addedCatalog, appliedRhythm };
+}
+
+// ---------- Visual Plan Comparison (Diff Engine for Wochenplan Liste & Kalender) ----------
+
+let pendingPlanComparison = null;
+let pendingComparisonDisabled = new Set();
+
+export function setPendingPlanComparison(proposal, { source = 'Gemini Pro', notes = '' } = {}) {
+  pendingPlanComparison = proposal ? { ...proposal, _source: source, _notes: notes || '' } : null;
+  pendingComparisonDisabled = new Set();
+}
+
+export function getPendingPlanComparison() {
+  return pendingPlanComparison;
+}
+
+export function getPendingComparisonDisabledSet() {
+  return pendingComparisonDisabled;
+}
+
+export function toggleComparisonDiffId(diffId) {
+  if (!diffId) return;
+  if (pendingComparisonDisabled.has(diffId)) pendingComparisonDisabled.delete(diffId);
+  else pendingComparisonDisabled.add(diffId);
+}
+
+export function clearPendingPlanComparison() {
+  pendingPlanComparison = null;
+  pendingComparisonDisabled = new Set();
+}
+
+function normTitleKey(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/[^a-zäöüß0-9]+/g, ' ')
+    .trim();
+}
+
+export function computePlanDiff(currentWeekItems = [], proposal = null) {
+  if (!proposal) {
+    return { added: [], moved: [], removed: [], unchanged: [], totalChanges: 0 };
+  }
+  const replaceSet = new Set(proposal.replaceDates || []);
+  const openCurrent = (currentWeekItems || []).filter((c) => !c.done);
+  const matchedCurIds = new Set();
+  const added = [];
+  const moved = [];
+  const unchanged = [];
+
+  (proposal.items || []).forEach((propItem, idx) => {
+    const pNorm = normTitleKey(propItem.title);
+    let match = null;
+    if (propItem.backlogId) {
+      match = openCurrent.find((c) => !matchedCurIds.has(c.id) && c.backlogId && c.backlogId === propItem.backlogId);
+    }
+    if (!match && pNorm) {
+      match = openCurrent.find((c) => !matchedCurIds.has(c.id) && normTitleKey(c.title) === pNorm);
+    }
+    if (!match && pNorm && pNorm.length >= 10) {
+      match = openCurrent.find((c) => {
+        if (matchedCurIds.has(c.id)) return false;
+        const cNorm = normTitleKey(c.title);
+        return cNorm && (cNorm.includes(pNorm) || pNorm.includes(cNorm));
+      });
+    }
+
+    if (match) {
+      matchedCurIds.add(match.id);
+      const dayChanged = match.d !== propItem.d;
+      const timeChanged = String(match.timeLabel || '').trim() !== String(propItem.timeLabel || '').trim();
+      const titleChanged = String(match.title || '').trim() !== String(propItem.title || '').trim();
+      const estChanged = propItem.estMin > 0 && Number(match.estMin || 0) !== Number(propItem.estMin || 0);
+      if (dayChanged || timeChanged || titleChanged || estChanged) {
+        moved.push({
+          diffId: `mov_${idx}_${match.id}`,
+          type: 'moved',
+          before: match,
+          item: propItem,
+          dayChanged,
+          timeChanged,
+          estChanged
+        });
+      } else {
+        unchanged.push({ before: match, item: propItem });
+      }
+    } else {
+      added.push({
+        diffId: `add_${idx}`,
+        type: 'added',
+        item: propItem
+      });
+    }
+  });
+
+  const removed = [];
+  for (const cur of openCurrent) {
+    if (matchedCurIds.has(cur.id)) continue;
+    if (replaceSet.has(cur.d)) {
+      removed.push({
+        diffId: `rem_${cur.id}`,
+        type: 'removed',
+        before: cur
+      });
+    }
+  }
+
+  return {
+    added,
+    moved,
+    removed,
+    unchanged,
+    totalChanges: added.length + moved.length + removed.length
+  };
+}
+
+export function applySelectedPlanDiff(currentWeekItems, proposal, disabledIds = new Set()) {
+  if (!proposal) return { added: 0, moved: 0, removed: 0, reminders: 0, catalog: 0, rhythm: false };
+  const diff = computePlanDiff(currentWeekItems, proposal);
+  store.pushUndo('Gemini-Plan-Vergleich übernommen');
+
+  const nowTs = Date.now();
+  const calCatalog = store.getCalibratedTaskCatalog();
+  let movedCnt = 0;
+  let addedCnt = 0;
+  let removedCnt = 0;
+
+  for (const m of diff.moved) {
+    if (disabledIds.has(m.diffId)) continue;
+    const target = (store.state.checklist || []).find((x) => x.id === m.before.id);
+    if (!target) continue;
+    target.d = m.item.d;
+    target.timeLabel = String(m.item.timeLabel || '').trim();
+    target.title = m.item.title;
+    target.kind = ['l', 'a', 'p'].includes(m.item.kind) ? m.item.kind : (target.kind || 'l');
+    if (m.item.estMin > 0) target.estMin = m.item.estMin;
+    if (m.item.catalogId) target.catalogId = m.item.catalogId;
+    target.updatedAt = nowTs;
+    movedCnt++;
+  }
+
+  for (const a of diff.added) {
+    if (disabledIds.has(a.diffId)) continue;
+    const validBacklogId = a.item.backlogId && (store.state.backlog || []).some((b) => b.id === a.item.backlogId)
+      ? a.item.backlogId : '';
+    const matchedCat = a.item.catalogId
+      ? calCatalog.find((c) => c.id === a.item.catalogId)
+      : store.matchCatalogItemForText(a.item.title, '', '');
+    const resolvedCat = matchedCat ? calCatalog.find((c) => c.id === matchedCat.id) : null;
+    store.state.checklist.push({
+      id: `chk_${nowTs}_${Math.random().toString(36).slice(2, 6)}`,
+      d: a.item.d,
+      timeLabel: String(a.item.timeLabel || '').trim(),
+      title: a.item.title,
+      kind: ['l', 'a', 'p'].includes(a.item.kind) ? a.item.kind : 'l',
+      estMin: a.item.estMin > 0 ? a.item.estMin : (resolvedCat ? resolvedCat.effectiveMin : 60),
+      moduleId: '',
+      backlogId: validBacklogId,
+      catalogId: resolvedCat ? resolvedCat.id : '',
+      done: false,
+      source: 'ai',
+      updatedAt: nowTs
+    });
+    addedCnt++;
+  }
+
+  const removeIdSet = new Set();
+  for (const r of diff.removed) {
+    if (disabledIds.has(r.diffId)) continue;
+    removeIdSet.add(r.before.id);
+    store.markDeleted(r.before.id);
+    removedCnt++;
+  }
+  if (removeIdSet.size) {
+    store.state.checklist = (store.state.checklist || []).filter((x) => !removeIdSet.has(x.id));
+  }
+
+  if (proposal.dayNotes && typeof proposal.dayNotes === 'object') {
+    if (!store.state.dayNotes) store.state.dayNotes = {};
+    for (const [dStr, note] of Object.entries(proposal.dayNotes)) {
+      if (isValidIsoDate(dStr) && note) {
+        store.state.dayNotes[dStr] = String(note).trim();
+        store.touchMapKey('dayNotes', dStr);
+      }
+    }
+  }
+
+  let remCnt = 0;
+  for (const txt of (proposal.reminders || [])) {
+    const clean = String(txt || '').trim();
+    if (!clean) continue;
+    const exists = (store.state.reminders || []).some((x) => x.text.toLowerCase() === clean.toLowerCase());
+    if (!exists) {
+      store.state.reminders.push({
+        id: `rem_${nowTs}_${Math.random().toString(36).slice(2, 5)}`,
+        text: clean,
+        date: '',
+        done: false,
+        updatedAt: nowTs
+      });
+      remCnt++;
+    }
+  }
+
+  const catCnt = Array.isArray(proposal.newCatalogItems) && proposal.newCatalogItems.length
+    ? store.addCatalogItemsFromAi(proposal.newCatalogItems, { save: false })
+    : 0;
+
+  let rhythm = false;
+  if (proposal.suggestedRhythm) {
+    store.state.ai.rhythmNotes = proposal.suggestedRhythm;
+    store.state.aiPrefsUpdatedAt = nowTs;
+    rhythm = true;
+  }
+
+  reconcileBacklogStatus();
+  clearPendingPlanComparison();
+  store.save();
+  return { added: addedCnt, moved: movedCnt, removed: removedCnt, reminders: remCnt, catalog: catCnt, rhythm };
+}
+
+// ---------- Forensic 1–10 Daily Rating Script (for BOTH Gemini Pro & Direct API!) ----------
+
+export function buildDailyRatingContext(nowDate = new Date()) {
+  const todayStr = toDateStr(nowDate);
+  const nowTimeStr = toTimeStr(nowDate);
+  const wdIdx = parseDateStr(todayStr).getDay();
+  const wdLabel = WEEKDAYS_DE[wdIdx];
+  reconcileBacklogStatus({ todayStr });
+
+  const stats = store.getOverallStats();
+  const patterns = store.getPersonalPatterns(todayStr);
+  const load7 = store.getLoadSummary7d(todayStr);
+  const live = store.getLiveRatio(todayStr, nowDate);
+  const caf = store.getCaffeineTodaySummary(nowDate);
+  const anki = getAnkiLoadSummary();
+  const todayBreak = store.getDayBreakdown(todayStr);
+  const goal = store.getGoalForDay(todayStr);
+  const isRest = store.isRestDay(todayStr);
+  const lectures = getDayLectures(todayStr, nowDate);
+  const calCatalog = store.getCalibratedTaskCatalog();
+  const todayChecklist = getChecklistForDay(todayStr);
+
+  // 1. Today's raw logged entries (with module, activity, partial, blockMin)
+  const todayEntries = store.getEntriesForDate(todayStr).map((x) => {
+    const mod = x.mod ? store.state.modules?.[x.mod] : null;
+    return {
+      uhrzeit: x.t || '',
+      art: x.k === 'a' ? 'anki' : x.k === 'p' ? 'vorlesung_prod' : 'lernen',
+      tagesStandOderDauerMin: Number(x.m) || 0,
+      ...(x.blockMin ? { blockDauerMin: x.blockMin } : {}),
+      ...(x.partial ? { teilfortschritt: true } : {}),
+      ...(x.autoLecture ? { autoVorlesung: true } : {}),
+      ...(mod ? { fach: mod.shortName } : (x.mod ? { fach: x.mod } : {})),
+      ...(x.act ? { taetigkeit: x.act } : {}),
+      ...(x.note ? { notiz: x.note } : {})
+    };
+  });
+
+  // 2. Today's Anki revlog & historical 7d / 30d Anki averages
+  const revByDay = store.state.anki?.reviewByDay || {};
+  const todayRevMap = revByDay[todayStr] || {};
+  let revTodaySec = 0;
+  let revTodayCards = 0;
+  const revTodayDecks = [];
+  for (const [deckName, obj] of Object.entries(todayRevMap)) {
+    const sec = Number(obj?.sec) || 0;
+    const cards = Number(obj?.cards) || 0;
+    revTodaySec += sec;
+    revTodayCards += cards;
+    if (sec > 0 || cards > 0) {
+      revTodayDecks.push({ stapel: deckName, min: Math.round(sec / 60), karten: cards });
+    }
+  }
+  const calcAnkiAvg = (daysBack) => {
+    let sumMin = 0;
+    for (let i = 1; i <= daysBack; i++) {
+      sumMin += store.getDayBreakdown(addDays(todayStr, -i)).a;
+    }
+    return Math.round(sumMin / daysBack);
+  };
+  const ankiSyncedToday = Boolean(anki.lastSyncAt && toDateStr(new Date(anki.lastSyncAt)) === todayStr);
+  const ankiDoneToday = store.isAnkiDoneDay(todayStr, anki.totalDue, { syncedToday: ankiSyncedToday });
+
+  // 3. Today's tasks, partial progress, pulled-forward work & overdue items
+  const doneTasks = todayChecklist.filter((c) => c.done).map((c) => ({
+    titel: c.title,
+    estMin: estimateChecklistItemMinutes(c, calCatalog),
+    ...(c.loggedMin > 0 ? { geloggtMin: c.loggedMin } : {}),
+    ...(c.pulledFromDate && c.pulledFromDate > todayStr ? { vorgezogenVon: c.pulledFromDate } : {})
+  }));
+  const partialOpenTasks = todayChecklist.filter((c) => !c.done && (Number(c.loggedMin) || 0) > 0).map((c) => ({
+    titel: c.title,
+    geloggtMin: Number(c.loggedMin) || 0,
+    geschaetztGesamtMin: estimateChecklistItemMinutes(c, calCatalog)
+  }));
+  const untouchedOpenTasks = todayChecklist.filter((c) => !c.done && !(Number(c.loggedMin) > 0)).map((c) => ({
+    titel: c.title,
+    estMin: estimateChecklistItemMinutes(c, calCatalog),
+    ...(c.timeLabel ? { zeitfenster: c.timeLabel } : {})
+  }));
+  const pulledToday = todayChecklist.filter((c) => c.pulledFromDate && c.pulledFromDate > todayStr);
+  const boughtForwardMin = pulledToday.reduce((s, c) => s + (c.loggedMin > 0 ? c.loggedMin : estimateChecklistItemMinutes(c, calCatalog)), 0);
+  const overdueCount = (store.state.checklist || []).filter((c) => !c.done && c.d < todayStr).length;
+
+  // 4. Today's Uni hardness & exact matching historical capacity baseline
+  const liveLectures = lectures.filter((l) => !l.cancelled && l.mode === 'live' && l.override !== 'skipped');
+  const videoLectures = lectures.filter((l) => !l.cancelled && l.mode === 'video');
+  const attendedLectures = lectures.filter((l) => !l.cancelled && l.attended);
+  const liveCount = liveLectures.length;
+  const uniBucket = liveCount === 0 ? '0_VL_frei' : liveCount <= 2 ? '1_bis_2_VL' : '3_plus_VL_hart';
+  const comparableUniAvgMin = liveCount === 0
+    ? patterns.capacityByUniLoad.freeDaysAvgMin
+    : liveCount <= 2
+      ? patterns.capacityByUniLoad.mediumUniAvgMin
+      : patterns.capacityByUniLoad.heavyUniAvgMin;
+
+  // 5. Last 7 days trajectory + 14-day wake avg + same weekday avg
+  const last7Days = [];
+  let sum6Learn = 0;
+  for (let i = 6; i >= 0; i--) {
+    const dStr = addDays(todayStr, -i);
+    const b = store.getDayBreakdown(dStr);
+    const dCaf = (store.state.cf || []).filter((x) => x.d === dStr).reduce((s, x) => s + (Number(x.mg) || 0), 0);
+    if (i > 0) sum6Learn += b.learnTotal;
+    last7Days.push({
+      d: dStr,
+      wd: WEEKDAYS_DE[parseDateStr(dStr).getDay()],
+      lernenGesamtMin: b.learnTotal,
+      davonAnkiMin: b.a,
+      vorlesungProdMin: b.p,
+      aufgewacht: store.state.w?.[dStr] || '',
+      koffeinMg: dCaf,
+      ruhetag: store.isRestDay(dStr)
+    });
+  }
+  const avgPrev6DaysMin = Math.round(sum6Learn / 6);
+
+  const wakeMins14 = [];
+  for (let i = 1; i <= 14; i++) {
+    const w = store.state.w?.[addDays(todayStr, -i)];
+    if (w) wakeMins14.push(timeToMin(w));
+  }
+  const avgWake14Str = wakeMins14.length
+    ? minToTime(Math.round(wakeMins14.reduce((a, b) => a + b, 0) / wakeMins14.length))
+    : '';
+
+  const sameWeekdayEntry = stats.weekdayAvgs?.[wdIdx];
+  const sameWeekdayAvgMin = sameWeekdayEntry ? Math.round(sameWeekdayEntry.avg || 0) : 0;
+
+  const subjectBalance = store.getSubjectBalance();
+
+  return {
+    bewertungsZeitpunkt: {
+      datum: todayStr,
+      wochentag: wdLabel,
+      aktuelleUhrzeit: nowTimeStr,
+      energieModus: store.state.ai.energyMode || 'normal',
+      istRuhetag: isRest,
+      tageszielMindestMin: goal,
+      zielErreichtProzent: goal > 0 ? Math.round((todayBreak.learnTotal / goal) * 100) : 100
+    },
+    heutigeLeistung: {
+      lernenOhneAnkiMin: todayBreak.l,
+      ankiMin: todayBreak.a,
+      lernenGesamtMin: todayBreak.learnTotal,
+      vorlesungUndProdMin: todayBreak.p,
+      gesamtInklUniMin: todayBreak.total,
+      einzelneEintraegeHeute: todayEntries
+    },
+    ankiHeuteVsSonst: {
+      heuteAbgehakt: ankiDoneToday,
+      heuteSynced: ankiSyncedToday,
+      revlogMinHeute: Math.round(revTodaySec / 60),
+      revlogKartenHeute: revTodayCards,
+      revlogNachStapelHeute: revTodayDecks,
+      nochFaellig: {
+        neuBlau: anki.totalNew,
+        lernenRot: anki.totalLearn,
+        reviewGruen: anki.totalReview,
+        gesamt: anki.totalDue,
+        restZeitGeschaetztMin: anki.estMinutes
+      },
+      schnittAnki7TageMin: calcAnkiAvg(7),
+      schnittAnki30TageMin: calcAnkiAvg(30),
+      echtesAntwortTempo: store.state.anki?.paceStats || null
+    },
+    aufgabenUndVorarbeitenHeute: {
+      erledigtAnzahl: doneTasks.length,
+      erledigtListe: doneTasks,
+      teilbearbeitetMitPlusZeit: partialOpenTasks,
+      nochOffenHeuteAnzahl: untouchedOpenTasks.length,
+      nochOffenHeuteListe: untouchedOpenTasks,
+      heuteVorgezogenAnzahl: pulledToday.length,
+      heuteVorgezogenMin: boughtForwardMin,
+      ueberfaelligeOffeneAufgaben: overdueCount,
+      offenerRueckstandAnzahl: (store.state.backlog || []).filter((b) => b.status === 'open' || b.status === 'overdue').length
+    },
+    uniHaerteHeute: {
+      kategorie: uniBucket,
+      liveTermineAnzahl: liveCount,
+      geplanteLiveUniMin: liveLectures.reduce((s, l) => s + l.durationMin, 0),
+      besuchteUniMin: attendedLectures.reduce((s, l) => s + l.durationMin, 0),
+      videoTermineHeute: videoLectures.map((l) => `${l.shortName} (${l.start}–${l.end})`),
+      liveTermineListe: liveLectures.map((l) => ({
+        fach: l.shortName,
+        zeit: `${l.start}–${l.end}`,
+        typ: l.effectiveType,
+        besucht: l.attended,
+        vorbei: l.endedToday
+      }))
+    },
+    bioRhythmusQuoteUndKoffein: {
+      aufgewachtUm: store.state.w?.[todayStr] || '',
+      aufwachSchnittLetzte14Tage: avgWake14Str,
+      geplanteEinschlafzeit: store.getSleepTimeStr(todayStr),
+      liveWachzeitQuote: live.hasWake ? {
+        bisherWachMin: Math.round(live.span.elapsedMin),
+        lernenQuoteAktuellPct: Number(live.learnPct.toFixed(1)),
+        gesamtInklUniQuoteAktuellPct: Number(live.bothPct.toFixed(1)),
+        prognoseTagesendeLernenPct: Number(live.endLearnPct.toFixed(1)),
+        prognoseTagesendeGesamtPct: Number(live.endBothPct.toFixed(1)),
+        historischerLernenQuoteSchnittPct: Number((stats.wakeStats?.learnQuote || 0).toFixed(1)),
+        historischerGesamtQuoteSchnittPct: Number((stats.wakeStats?.bothQuote || 0).toFixed(1))
+      } : null,
+      koffeinHeute: {
+        heuteMg: caf.todayMg,
+        tagesLimitMg: store.state.cl || 400,
+        aktuellImKoerperMg: Math.round(caf.currentMg),
+        restZurSchlafenszeitMg: Math.round(caf.sleepMg),
+        unter50MgAb: caf.under50Str,
+        historischerSchnittAnKoffeinTagenMg: Math.round(stats.cafStats?.cafAvgOnDays || 0),
+        eintraegeHeute: (store.state.cf || []).filter((x) => x.d === todayStr).map((x) => ({ t: x.t, mg: x.mg, n: x.n }))
+      }
+    },
+    historischerMassstab: {
+      vergleichGleicheUniLastAvgMin: comparableUniAvgMin,
+      vergleichGleicherWochentagAvgMin: sameWeekdayAvgMin,
+      schnittLetzte6VortageMin: avgPrev6DaysMin,
+      schnitt30TageMin: Math.round(stats.avg30 || 0),
+      schnittAktiveTageMin: Math.round(stats.avgActive || 0),
+      medianAktiveTageMin: Math.round(stats.median || 0),
+      rekordTag: stats.recordDay,
+      aktuelleSerieTage: stats.streaks?.current || 0,
+      laengsteSerieTage: stats.streaks?.longest || 0,
+      zielQuoteProzent: Math.round(stats.goalRate || 0),
+      belastung7TageStunden: Number(load7.total7Hours.toFixed(1)),
+      tageOhnePauseInFolge: load7.consecutiveDays,
+      letzte7TageVerlauf: last7Days,
+      fachBalanceGesamt: subjectBalance.slice(0, 8).map((s) => ({
+        fach: s.subject,
+        lernenMin: s.learnMin,
+        ankiOffen: s.ankiTotal,
+        offenerRueckstand: s.openBacklog
+      }))
+    }
+  };
+}
+
+export function buildDailyRatingInstruction() {
+  return `Du bist ein forensischer, ehrlicher und fairer Performance-Coach für einen Maschinenbau-Studenten am KIT.
+Antworte auf Deutsch, direkt, ohne Emojis und ohne leere Motivationsfloskeln.
+
+AUFGABE: Bewerte den HEUTIGEN TAG auf einer kalibrierten Skala von 1.0 bis 10.0 anhand ALLER echten Daten aus dem JSON – explizit IM VERGLEICH zu seinen historischen Vergleichswerten!
+
+KALIBRIERTE SKALA (halte dich streng daran, kein Gefälligkeits-Rating!):
+- 1.0–3.0: Klarer Durchhänger / Prokrastination trotz freier Zeit, kaum oder kein Output (ohne Ruhetag/Überlastung).
+- 3.5–4.9: Unter eigenem Schnitt für diese Uni-Last, spürbare Lücken bei Kernaufgaben oder Ankis.
+- 5.0–6.4: Solider Normaltag — entspricht ungefähr dem eigenen Schnitt bei gleicher Uni-Last ("vergleichGleicheUniLastAvgMin").
+- 6.5–7.9: Starker, überdurchschnittlicher Tag — klar über dem eigenen Vergleichsschnitt, gute Tiefe/Vorarbeiten oder starke Leistung trotz harter Uni-Last.
+- 8.0–9.0: Sehr starker Fokustag — deutlich über eigenem Schnitt + saubere Umsetzung + gute Balance ohne Raubbau.
+- 9.1–10.0: Ausnahmetag (nahe Rekord/Spitzenniveau, hoher Fokus-Anteil, Ankis & Kernfächer sauber abgedeckt).
+
+WICHTIGE FAIRNESS-REGELN:
+1. Berücksichtige die "aktuelleUhrzeit"! Wenn es erst 13:00 oder 15:00 ist, bewerte den bisherigen Zwischenstand fair gemessen an der bisherigen Wachzeit ("liveWachzeitQuote") und mach klar, wie der Tag noch auf 8+ gehoben werden kann.
+2. Vergleiche IMMER gegen "vergleichGleicheUniLastAvgMin" (0 VL vs. 1–2 VL vs. 3+ VL), "vergleichGleicherWochentagAvgMin", "schnitt30TageMin" und die letzten 7 Tage! 2 h Lernen nach 4,5 h Live-Uni sind deutlich stärker als 2 h an einem komplett freien Tag.
+3. Berücksichtige Teilfortschritte ("teilbearbeitetMitPlusZeit"), vorgezogene Aufgaben ("heuteVorgezogenMin") und echte Anki-Karten ("revlogKartenHeute").
+4. Prüfe Bio-Signale ehrlich: spätes Aufwachen vs. 14T-Schnitt, Koffein zur Schlafenszeit ("restZurSchlafenszeitMg" > 70 mg ist ein echtes Schlaf-Risiko!), und Ermüdungsschutz ("belastung7TageStunden" >= 34 h oder "tageOhnePauseInFolge" >= 7 → ein moderater Tag oder Ruhetag ist klug, kein Versagen!).
+
+AUSGABEFORMAT:
+1. Kurzes, prägnantes Urteil (max. 12–16 Zeilen Fließtext/Stichpunkte mit konkreten Zahlenvergleichen).
+2. Hänge am Ende EXAKT diesen JSON-Block an, damit die App deine Bewertung als Score-Karte anzeigen kann:
+\`\`\`json
+{
+  "dailyRating": {
+    "score": 7.6,
+    "verdict": "Kurzes 4-7 Wort Urteil",
+    "comparisonSummary": "1 Satz Zahlenvergleich (z. B. +42 min über deinem 2-VL-Schnitt, Wachzeit-Quote 28 % vs. 21 % Schnitt)",
+    "strengths": [
+      "Konkrete Stärke 1 mit Zahl",
+      "Konkrete Stärke 2 mit Zahl"
+    ],
+    "gaps": [
+      "Konkrete Lücke / Risiko 1 (z. B. Koffein, offene Pflicht, Fach-Balance)"
+    ],
+    "nextStep": "1 konkreter, realistischer Hebel für heute Abend oder morgen früh"
+  }
+}
+\`\`\``;
+}
+
+export function buildDailyRatingBridgePrompt(extraNote = '') {
+  const ctx = buildDailyRatingContext(new Date());
+  return `${buildDailyRatingInstruction()}
+
+---
+ALLE HEUTIGEN & HISTORISCHEN DATEN (JSON):
+${JSON.stringify(ctx, null, 2)}
+
+---
+AUFTRAG:
+Bewerte meinen heutigen Tag ehrlich von 1 bis 10 im Vergleich zu meinen sonstigen Tagen (gleiche Uni-Last, Wochentag, 7T/30T-Schnitt, Anki, Vorarbeiten, Wachzeit-Quote, Koffein & Belastung).${extraNote ? `\nZusatz-Kontext von mir: ${extraNote}` : ''}`;
+}
+
+export function extractDailyRatingFromReply(text) {
+  if (!text) return null;
+  for (const jsonStr of extractAllJsonBlocks(text)) {
+    try {
+      const parsed = JSON.parse(jsonStr);
+      const r = parsed?.dailyRating || (parsed && typeof parsed.score === 'number' ? parsed : null);
+      if (r && Number.isFinite(Number(r.score))) {
+        const score = Math.max(1, Math.min(10, Math.round(Number(r.score) * 10) / 10));
+        return {
+          score,
+          verdict: String(r.verdict || '').trim() || (score >= 8 ? 'Sehr starker Tag' : score >= 6.5 ? 'Starker Tag' : score >= 5 ? 'Solider Normaltag' : 'Ausbaufähiger Tag'),
+          comparisonSummary: String(r.comparisonSummary || '').trim(),
+          strengths: Array.isArray(r.strengths) ? r.strengths.map((s) => String(s || '').trim()).filter(Boolean) : [],
+          gaps: Array.isArray(r.gaps) ? r.gaps.map((s) => String(s || '').trim()).filter(Boolean) : [],
+          nextStep: String(r.nextStep || '').trim(),
+          rawDisplayText: stripJsonBlock(text)
+        };
+      }
+    } catch { /* try next block */ }
+  }
+  const m = /\b(10(?:[.,]0)?|[1-9](?:[.,]\d)?)\s*\/\s*10\b/.exec(text);
+  if (m) {
+    const score = Math.max(1, Math.min(10, Math.round(Number(m[1].replace(',', '.')) * 10) / 10));
+    return {
+      score,
+      verdict: score >= 8 ? 'Sehr starker Tag' : score >= 6.5 ? 'Starker Tag' : score >= 5 ? 'Solider Normaltag' : 'Ausbaufähiger Tag',
+      comparisonSummary: '',
+      strengths: [],
+      gaps: [],
+      nextStep: '',
+      rawDisplayText: stripJsonBlock(text) || text.trim()
+    };
+  }
+  return null;
+}
+
+export async function runDailyRating(extraNote = '') {
+  const apiKey = (store.state.ai.apiKey || '').replace(/\s+/g, '');
+  if (!apiKey) {
+    throw new Error('Kein Gemini API-Key hinterlegt. Nutze oben „Heute bewerten (1–10)“ für Gemini Pro!');
+  }
+  const ctx = buildDailyRatingContext(new Date());
+  const sys = buildDailyRatingInstruction();
+  const contents = [{
+    role: 'user',
+    parts: [{
+      text: `Heutige & historische Daten:\n${JSON.stringify(ctx)}\n\nBewerte meinen heutigen Tag ehrlich von 1 bis 10 im Vergleich zu meinen sonstigen Tagen.${extraNote ? `\nZusatz-Kontext: ${extraNote}` : ''}`
+    }]
+  }];
+
+  const preferred = store.state.ai.model || 'gemini-2.5-flash';
+  const result = await callGeminiWithFallback({ apiKey, preferred, contents, systemInstruction: sys });
+  const rating = extractDailyRatingFromReply(result.text);
+  return {
+    rawText: result.text,
+    displayText: stripJsonBlock(result.text) || result.text,
+    rating,
+    modelUsed: result.modelUsed,
+    usedFallback: result.modelUsed !== preferred
+  };
 }

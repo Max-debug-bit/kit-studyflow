@@ -456,6 +456,7 @@ export function mergeStates(localRaw, remoteRaw) {
     sx: mergeTimestampedMap('sx'),
     lectureAttendance: mergeTimestampedMap('lectureAttendance'),
     eventOverrides: mergeTimestampedMap('eventOverrides'),
+    slotRules: mergeTimestampedMap('slotRules'),
     restDays: mergeTimestampedMap('restDays'),
     ankiDoneDays: mergeTimestampedMap('ankiDoneDays'),
     autopilotHandled: mergeMap(secondary.autopilotHandled, primary.autopilotHandled),
@@ -740,7 +741,7 @@ export async function pullFromGist({ preferRemote = false, fromBackgroundSync = 
         store.invalidateCaches();
         reconcileBacklogStatus();
         if (store.state.autoLogLectures) syncDayLecturesToProductive(toDateStr(), { save: false });
-        store.save({ skipSync: true, preserveTimestamp: true, fromBackgroundSync });
+        store.save({ skipSync: true, preserveTimestamp: true, fromBackgroundSync, skipUndo: true });
         updatedState = true;
       } else {
         const localBeforeSig = canonicalSyncSig(store.state);
@@ -754,7 +755,7 @@ export async function pullFromGist({ preferRemote = false, fromBackgroundSync = 
         updatedState = afterSig !== localBeforeSig || Boolean(lecRes?.changed);
         needsPushBack = afterSig !== remoteSig || Boolean(lecRes?.changed);
         if (updatedState) {
-          store.save({ skipSync: true, preserveTimestamp: true, fromBackgroundSync });
+          store.save({ skipSync: true, preserveTimestamp: true, fromBackgroundSync, skipUndo: true });
         }
       }
     } else {
