@@ -195,7 +195,19 @@ export function getChecklistForDay(dStr) {
   return (store.state.checklist || []).filter((c) => c.d === dStr);
 }
 
-export function addChecklistItem({ d, title, timeLabel = '', kind = 'l', estMin = 0, moduleId = '', backlogId = '', catalogId = '', source = 'manual' }) {
+export function addChecklistItem({
+  d,
+  title,
+  timeLabel = '',
+  kind = 'l',
+  estMin = 0,
+  moduleId = '',
+  backlogId = '',
+  catalogId = '',
+  originKey = '',
+  customEstOverride = false,
+  source = 'manual'
+}) {
   const clean = (title || '').trim();
   if (!clean) return null;
   const validBacklogId = backlogId && store.state.backlog.some((b) => b.id === backlogId) ? backlogId : '';
@@ -216,6 +228,8 @@ export function addChecklistItem({ d, title, timeLabel = '', kind = 'l', estMin 
     moduleId: moduleId || '',
     backlogId: validBacklogId,
     catalogId: resolvedCat ? resolvedCat.id : '',
+    ...(originKey ? { originKey } : {}),
+    ...(customEstOverride ? { customEstOverride: true } : {}),
     done: false,
     source,
     updatedAt: Date.now()
@@ -226,21 +240,76 @@ export function addChecklistItem({ d, title, timeLabel = '', kind = 'l', estMin 
   return item;
 }
 
-export function estimateChecklistItemMinutes(item, calibratedCatalog = null) {
+export function estimateChecklistItemMinutes(item, calibratedCatalog = null, basisOverride = null) {
   if (!item) return 0;
-  const cal = calibratedCatalog || store.getCalibratedTaskCatalog();
+  if (item.customEstOverride && Number(item.estMin) > 0) return Math.round(Number(item.estMin));
+  const cal = calibratedCatalog || store.getCalibratedTaskCatalog(basisOverride);
   if (item.catalogId) {
     const hit = cal.find((c) => c.id === item.catalogId);
-    if (hit && hit.effectiveMin > 0) return hit.effectiveMin;
+    if (hit) {
+      const m = store.resolveCatalogMinutes(hit, basisOverride);
+      if (m > 0) return m;
+    }
   }
   const matched = store.matchCatalogItemForText(item.title || '', '', item.moduleId || '');
   if (matched) {
     const hit = cal.find((c) => c.id === matched.id);
-    if (hit && hit.effectiveMin > 0) return hit.effectiveMin;
+    if (hit) {
+      const m = store.resolveCatalogMinutes(hit, basisOverride);
+      if (m > 0) return m;
+    }
   }
   if (Number(item.estMin) > 0) return Math.round(Number(item.estMin));
   const extracted = extractMinutesFromTitle(item.title || '');
   return extracted > 0 ? extracted : 60;
+}
+
+export function parseTimeLabelRange(timeLabel = '', fallbackDurationMin = 60) {
+  const txt = String(timeLabel || '').trim();
+  if (!txt) return null;
+  const rangeRe = /(\d{1,2}):(\d{2})\s*[–-]\s*(\d{1,2}):(\d{2})/;
+  const rm = rangeRe.exec(txt);
+  if (rm) {
+    const sh = Number(rm[1]);
+    const sm = Number(rm[2]);
+    const eh = Number(rm[3]);
+    const em = Number(rm[4]);
+    if (sh >= 0 && sh <= 23 && sm >= 0 && sm <= 59 && eh >= 0 && eh <= 23 && em >= 0 && em <= 59) {
+      const startMin = sh * 60 + sm;
+      let endMin = eh * 60 + em;
+      if (endMin <= startMin) endMin = startMin + Math.max(15, Number(fallbackDurationMin) || 60);
+      return {
+        startMin,
+        endMin,
+        startStr: `${pad2(sh)}:${pad2(sm)}`,
+        endStr: `${pad2(Math.floor(Math.min(1439, endMin) / 60))}:${pad2(Math.min(1439, endMin) % 60)}`
+      };
+    }
+  }
+  const singleRe = /(\d{1,2}):(\d{2})/;
+  const sm2 = singleRe.exec(txt);
+  if (sm2) {
+    const sh = Number(sm2[1]);
+    const sm = Number(sm2[2]);
+    if (sh >= 0 && sh <= 23 && sm >= 0 && sm <= 59) {
+      const startMin = sh * 60 + sm;
+      const dur = Math.max(15, Math.min(480, Number(fallbackDurationMin) || 60));
+      const endMin = Math.min(23 * 60 + 55, startMin + dur);
+      return {
+        startMin,
+        endMin,
+        startStr: `${pad2(sh)}:${pad2(sm)}`,
+        endStr: `${pad2(Math.floor(endMin / 60))}:${pad2(endMin % 60)}`
+      };
+    }
+  }
+  return null;
+}
+
+export function formatTimeRangeFromMinutes(startMin, durationMin = 60) {
+  const s = Math.max(0, Math.min(23 * 60 + 45, Math.round(startMin)));
+  const e = Math.max(s + 15, Math.min(23 * 60 + 59, s + Math.max(15, Math.round(durationMin || 60))));
+  return `${pad2(Math.floor(s / 60))}:${pad2(s % 60)}–${pad2(Math.floor(e / 60))}:${pad2(e % 60)}`;
 }
 
 export function moveChecklistItemToDate(id, targetDateStr, { save = true } = {}) {
@@ -474,28 +543,75 @@ export function deleteReminder(id) {
   store.save();
 }
 
-// ---------- Custom Events (Weekly like TM-Tut Do 09:45-11:15 & One-off like MKL-Workshops) ----------
+// ---------- Custom Events (Weekly, Biweekly, One-off & Multi-Date e.g. MKL-Workshops) ----------
 
-export function addCustomEvent({ title, recurrence = 'weekly', weekday = 4, date = '', start = '09:45', end = '11:15', eventType = 'exercise', liveReviewMinutes = 0, location = '' }) {
+export function upsertCustomEvent({
+  id = '',
+  title,
+  recurrence = 'weekly',
+  weekday = 4,
+  date = '',
+  dates = [],
+  anchorDate = '',
+  start = '09:45',
+  end = '11:15',
+  eventType = 'exercise',
+  liveReviewMinutes = 0,
+  location = ''
+}) {
   const clean = (title || '').trim();
   if (!clean) return null;
+  const validRec = ['weekly', 'biweekly', 'once', 'dates'].includes(recurrence) ? recurrence : 'weekly';
+  const cleanDates = Array.from(
+    new Set((Array.isArray(dates) ? dates : []).map((d) => String(d || '').trim()).filter(isValidIsoDate))
+  ).sort();
+  const cleanDate = isValidIsoDate(date) ? date : (cleanDates[0] || '');
+  const cleanAnchor = isValidIsoDate(anchorDate) ? anchorDate : (cleanDate || toDateStr());
+  const nowTs = Date.now();
+
+  if (!Array.isArray(store.state.customEvents)) store.state.customEvents = [];
+  const existing = id ? store.state.customEvents.find((x) => x.id === id) : null;
+  if (existing) {
+    existing.title = clean;
+    existing.shortName = clean;
+    existing.recurrence = validRec;
+    existing.weekday = Number(weekday);
+    existing.date = validRec === 'once' ? cleanDate : '';
+    existing.dates = validRec === 'dates' ? cleanDates : [];
+    existing.anchorDate = validRec === 'biweekly' ? cleanAnchor : '';
+    existing.start = start;
+    existing.end = end;
+    existing.eventType = eventType;
+    existing.liveReviewMinutes = Math.max(0, Number(liveReviewMinutes) || 0);
+    existing.location = (location || '').trim();
+    existing.updatedAt = nowTs;
+    store.save();
+    return existing;
+  }
+
   const ev = {
-    id: `cev_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+    id: `cev_${nowTs}_${Math.random().toString(36).slice(2, 5)}`,
     title: clean,
     shortName: clean,
-    recurrence, // 'weekly' | 'once'
+    recurrence: validRec, // 'weekly' | 'biweekly' | 'once' | 'dates'
     weekday: Number(weekday), // 0=So..6=Sa
-    date: date || '',
+    date: validRec === 'once' ? cleanDate : '',
+    dates: validRec === 'dates' ? cleanDates : [],
+    anchorDate: validRec === 'biweekly' ? cleanAnchor : '',
     start,
     end,
     eventType, // 'lecture' | 'exercise' | 'workshop'
     liveReviewMinutes: Math.max(0, Number(liveReviewMinutes) || 0),
     location: (location || '').trim(),
-    updatedAt: Date.now()
+    updatedAt: nowTs
   };
   store.state.customEvents.push(ev);
   store.save();
   return ev;
+}
+
+export function addCustomEvent(opts) {
+  return upsertCustomEvent(opts);
 }
 
 export function deleteCustomEvent(id) {
@@ -593,10 +709,23 @@ export function dismissAutopilotSuggestion(uid) {
 
 function expandCustomEventsForDay(dStr) {
   const dow = parseDateStr(dStr).getDay();
+  const targetDateObj = parseDateStr(dStr);
   const list = [];
   for (const c of (store.state.customEvents || [])) {
-    const matches = (c.recurrence === 'weekly' && Number(c.weekday) === dow) ||
-                    (c.recurrence === 'once' && c.date === dStr);
+    let matches = false;
+    if (c.recurrence === 'weekly') {
+      matches = Number(c.weekday) === dow;
+    } else if (c.recurrence === 'once') {
+      matches = c.date === dStr;
+    } else if (c.recurrence === 'dates') {
+      matches = Array.isArray(c.dates) && c.dates.includes(dStr);
+    } else if (c.recurrence === 'biweekly') {
+      const anchor = c.anchorDate || c.date || '';
+      if (anchor && isValidIsoDate(anchor) && dStr >= anchor) {
+        const diffDays = Math.round((targetDateObj - parseDateStr(anchor)) / 86400000);
+        matches = diffDays >= 0 && diffDays % 14 === 0;
+      }
+    }
     if (!matches) continue;
     list.push({
       uid: `custom_${c.id}_${dStr}`,
@@ -615,6 +744,261 @@ function expandCustomEventsForDay(dStr) {
     });
   }
   return list;
+}
+
+// ---------- Separated Day Time Breakdown (Uni/Lectures vs Open Learning Time) & Deterministic Weekly Workload ----------
+
+export function getDayTimeBreakdownForPlan(dStr, calibratedCatalog = null, basisOverride = null, nowDate = new Date()) {
+  const todayStr = toDateStr(nowDate);
+  const lectures = getDayLectures(dStr, nowDate);
+  const activeLive = lectures.filter((l) => !l.cancelled && l.mode === 'live' && l.override !== 'skipped');
+  const uniTotalMin = activeLive.reduce((s, l) => s + l.durationMin, 0);
+  const uniRemainingMin = dStr < todayStr
+    ? 0
+    : dStr > todayStr
+      ? uniTotalMin
+      : activeLive.filter((l) => !l.endedToday).reduce((s, l) => s + l.durationMin, 0);
+
+  const cal = calibratedCatalog || store.getCalibratedTaskCatalog(basisOverride);
+  const items = getChecklistForDay(dStr);
+  let openLearnMin = 0;
+  let doneLearnMin = 0;
+  let openProdMin = 0;
+
+  for (const it of items) {
+    const full = estimateChecklistItemMinutes(it, cal, basisOverride);
+    const logged = Math.max(0, Number(it.loggedMin) || 0);
+    if (it.kind === 'p') {
+      if (!it.done) openProdMin += Math.max(0, full - logged);
+    } else if (it.done) {
+      doneLearnMin += logged > 0 ? logged : full;
+    } else {
+      openLearnMin += Math.max(0, full - logged);
+      doneLearnMin += logged;
+    }
+  }
+
+  return {
+    lectures,
+    items,
+    uniTotalMin,
+    uniRemainingMin,
+    openLearnMin,
+    doneLearnMin,
+    openProdMin
+  };
+}
+
+export function dismissWeeklyWorkloadItem(originKey) {
+  if (!originKey) return;
+  if (!store.state.workloadDismissed) store.state.workloadDismissed = {};
+  store.state.workloadDismissed[originKey] = Date.now();
+  store.touchMapKey('workloadDismissed', originKey);
+  store.save();
+}
+
+export function restoreWeeklyWorkloadItem(originKey) {
+  if (!originKey || !store.state.workloadDismissed) return;
+  delete store.state.workloadDismissed[originKey];
+  store.touchMapKey('workloadDismissed', originKey);
+  store.save();
+}
+
+export function getWeeklyExpectedWorkload(mondayStr, { catalog = null, estBasis = null } = {}) {
+  const basis = estBasis || store.getEstBasis();
+  const cal = catalog || store.getCalibratedTaskCatalog(basis);
+  const sundayStr = addDays(mondayStr, 6);
+  const dismissedMap = store.state.workloadDismissed || {};
+  const allChecklist = store.state.checklist || [];
+  const weekChecklist = allChecklist.filter((c) => c.d >= mondayStr && c.d <= sundayStr);
+
+  const findScheduledMatch = (originKey, backlogId = '') => {
+    if (originKey) {
+      const byOrigin = allChecklist.find((c) => c.originKey === originKey);
+      if (byOrigin) return byOrigin;
+    }
+    if (backlogId) {
+      const byBl = weekChecklist.find((c) => c.backlogId === backlogId) || allChecklist.find((c) => c.backlogId === backlogId && c.done);
+      if (byBl) return byBl;
+    }
+    return null;
+  };
+
+  const buildTimeInfo = (title, act, modId, fallbackCustomMin) => {
+    const matched = store.matchCatalogItemForText(title, act, modId);
+    const catObj = matched ? cal.find((c) => c.id === matched.id) : null;
+    const customMin = catObj ? catObj.customMin : Math.max(15, Number(fallbackCustomMin) || 60);
+    const avgRealMin = catObj ? (catObj.avgRealMin || 0) : 0;
+    const p75RealMin = catObj ? (catObj.p75RealMin || 0) : 0;
+    const sampleCount = catObj ? (catObj.sampleCount || 0) : 0;
+    const estMin = catObj ? store.resolveCatalogMinutes(catObj, basis) : customMin;
+    return {
+      catalogId: catObj ? catObj.id : '',
+      customMin,
+      avgRealMin,
+      p75RealMin,
+      sampleCount,
+      estMin
+    };
+  };
+
+  const items = [];
+  let totalUniMin = 0;
+
+  for (let i = 0; i < 7; i++) {
+    const dStr = addDays(mondayStr, i);
+    const wd = WEEKDAYS_DE[parseDateStr(dStr).getDay()];
+    const lectures = getDayLectures(dStr);
+
+    for (const l of lectures) {
+      if (l.cancelled) continue;
+      if (l.mode === 'live' && l.override !== 'skipped') {
+        totalUniMin += l.durationMin;
+      }
+
+      const baseLabel = l.shortName.replace(/\s*\([^)]+\)/, '').trim();
+
+      if (l.mode === 'video' && l.videoStudyMinutes > 0) {
+        const originKey = `wk_${l.uid}_vid`;
+        const title = `${baseLabel}: ${l.effectiveType === 'exercise' ? 'Übungs' : 'VL'}-Video (${wd}, ${fmtDateShort(dStr)})`;
+        const tInfo = buildTimeInfo(title, 'video', l.moduleId || '', l.videoStudyMinutes);
+        const match = findScheduledMatch(originKey);
+        items.push({
+          originKey,
+          sourceType: 'video',
+          sourceDate: dStr,
+          sourceWd: wd,
+          title,
+          reason: `Video-Termin · ${wd} ${fmtDateShort(dStr)}`,
+          moduleId: l.moduleId || '',
+          kind: 'l',
+          ...tInfo,
+          status: match ? (match.done ? 'done' : 'scheduled') : 'open',
+          scheduledDate: match?.d || '',
+          scheduledTimeLabel: match?.timeLabel || '',
+          checklistId: match?.id || '',
+          dismissed: Boolean(dismissedMap[originKey])
+        });
+      } else if (l.mode === 'live' && (l.liveReviewMinutes > 0 || l.createsAnki)) {
+        const originKey = `wk_${l.uid}_rev`;
+        const typeLabel = l.effectiveType === 'workshop' ? 'Workshop' : l.effectiveType === 'exercise' ? 'Übung' : 'VL';
+        const title = `${baseLabel}: ${typeLabel} (${wd}, ${fmtDateShort(dStr)}) nacharbeiten${l.createsAnki ? ' + Ankis' : ''}`;
+        const tInfo = buildTimeInfo(title, 'review', l.moduleId || '', l.liveReviewMinutes || 75);
+        const match = findScheduledMatch(originKey);
+        items.push({
+          originKey,
+          sourceType: 'review',
+          sourceDate: dStr,
+          sourceWd: wd,
+          title,
+          reason: `${typeLabel} ${wd} ${l.start}–${l.end}`,
+          moduleId: l.moduleId || '',
+          kind: 'l',
+          ...tInfo,
+          status: match ? (match.done ? 'done' : 'scheduled') : 'open',
+          scheduledDate: match?.d || '',
+          scheduledTimeLabel: match?.timeLabel || '',
+          checklistId: match?.id || '',
+          dismissed: Boolean(dismissedMap[originKey])
+        });
+      }
+
+      if (l.triggersHomework) {
+        const originKey = `wk_${l.uid}_hw`;
+        const title = `${baseLabel}: Hausaufgabe (${wd}, ${fmtDateShort(dStr)})${l.homeworkMode === 'understanding' ? ' · Verständnis' : ''}`;
+        const tInfo = buildTimeInfo(title, 'homework', l.moduleId || '', 120);
+        const match = findScheduledMatch(originKey);
+        items.push({
+          originKey,
+          sourceType: 'homework',
+          sourceDate: dStr,
+          sourceWd: wd,
+          title,
+          reason: `Neue HA nach ${l.shortName}`,
+          moduleId: l.moduleId || '',
+          kind: 'l',
+          ...tInfo,
+          status: match ? (match.done ? 'done' : 'scheduled') : 'open',
+          scheduledDate: match?.d || '',
+          scheduledTimeLabel: match?.timeLabel || '',
+          checklistId: match?.id || '',
+          dismissed: Boolean(dismissedMap[originKey])
+        });
+      }
+    }
+  }
+
+  // Append open / overdue backlog items so everything you need to distribute sits in ONE place
+  for (const b of (store.state.backlog || [])) {
+    if (b.status !== 'open' && b.status !== 'overdue') continue;
+    const originKey = `bl_${b.id}`;
+    const tInfo = buildTimeInfo(b.title, '', b.moduleId || '', b.estMin || 90);
+    // Respect explicit backlog estMin if no catalog match
+    const estMin = tInfo.catalogId ? tInfo.estMin : (Number(b.estMin) || tInfo.estMin);
+    const customMin = tInfo.catalogId ? tInfo.customMin : (Number(b.estMin) || tInfo.customMin);
+    const match = findScheduledMatch(originKey, b.id);
+    items.push({
+      originKey,
+      backlogId: b.id,
+      sourceType: 'backlog',
+      sourceDate: b.scheduledDate || '',
+      sourceWd: '',
+      title: b.title,
+      reason: b.status === 'overdue' ? `Rückstand · überfällig (${fmtDateShort(b.scheduledDate)})` : 'Offener Rückstand',
+      moduleId: b.moduleId || '',
+      kind: b.kind || 'l',
+      ...tInfo,
+      customMin,
+      estMin,
+      status: match ? (match.done ? 'done' : 'scheduled') : 'open',
+      scheduledDate: match?.d || '',
+      scheduledTimeLabel: match?.timeLabel || '',
+      checklistId: match?.id || '',
+      dismissed: false
+    });
+  }
+
+  const openItems = items.filter((x) => x.status === 'open' && !x.dismissed);
+  const scheduledItems = items.filter((x) => x.status === 'scheduled' || x.status === 'done');
+  const dismissedItems = items.filter((x) => x.status === 'open' && x.dismissed);
+  const totalOpenMin = openItems.reduce((s, x) => s + (Number(x.estMin) || 0), 0);
+  const totalScheduledMin = scheduledItems.reduce((s, x) => s + (Number(x.estMin) || 0), 0);
+
+  return {
+    items,
+    openItems,
+    scheduledItems,
+    dismissedItems,
+    totalOpenMin,
+    totalScheduledMin,
+    totalUniMin
+  };
+}
+
+export function scheduleWorkloadItemToDay(wlItem, targetDate, timeLabel = '') {
+  if (!wlItem || !targetDate) return null;
+  if (wlItem.backlogId) {
+    const chk = scheduleBacklogToDay(wlItem.backlogId, targetDate, timeLabel);
+    if (chk) {
+      chk.originKey = wlItem.originKey;
+      if (wlItem.catalogId && !chk.catalogId) chk.catalogId = wlItem.catalogId;
+      if (wlItem.estMin > 0) chk.estMin = wlItem.estMin;
+      chk.updatedAt = Date.now();
+      store.save();
+    }
+    return chk;
+  }
+  return addChecklistItem({
+    d: targetDate,
+    timeLabel,
+    title: wlItem.title,
+    kind: wlItem.kind || 'l',
+    estMin: wlItem.estMin || wlItem.customMin || 60,
+    moduleId: wlItem.moduleId || '',
+    catalogId: wlItem.catalogId || '',
+    originKey: wlItem.originKey,
+    source: 'manual'
+  });
 }
 
 // ---------- Per-Date Event Overrides (MKL VL <-> Übung <-> Fällt aus) & Automatic Lecture -> Vorlesung/Produktiv (p) ----------

@@ -795,7 +795,7 @@ viewRoot.addEventListener('touchend', (e) => {
   const dx = e.changedTouches[0].clientX - touchStartX;
   const dy = e.changedTouches[0].clientY - touchStartY;
   if (Math.abs(dx) <= 95 || Math.abs(dy) >= 35) return;
-  if (e.target.closest('.chart-box, .heatmap-wrap, .chip-row, .segmented, .quick-dur-chips, input, textarea, select')) return;
+  if (e.target.closest('.chart-box, .heatmap-wrap, .chip-row, .segmented, .quick-dur-chips, .week-cal-scroll, input, textarea, select')) return;
 
   const idx = TABS.indexOf(currentTab);
   if (dx < 0 && idx < TABS.length - 1) navigate(TABS[idx + 1]);
@@ -848,7 +848,7 @@ async function backgroundSync({ showToast = false } = {}) {
   if (isGistConfigured() && store.secrets.gistId) {
     const res = await syncNow({ fromBackgroundSync: true });
     if (showToast && res.ok && (res.updatedState || res.updatedIcs)) {
-      toast(res.updatedIcs ? 'KIT-Kalender & Cloud-Daten aktualisiert.' : 'Cloud-Daten synchronisiert.', 'ok');
+      toast(res.updatedIcs ? 'Stundenplan & Cloud-Daten aktualisiert.' : 'Cloud-Daten synchronisiert.', 'ok');
     } else if (showToast && !res.ok && res.error) {
       toast(`Cloud-Sync fehlgeschlagen: ${res.error}`, 'err');
     }

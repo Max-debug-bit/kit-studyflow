@@ -107,7 +107,7 @@ export function renderMoreView(root, ctx) {
             </label>
             <label class="row" style="cursor:pointer;">
               <input type="checkbox" id="s-autolec" ${store.state.autoLogLectures ? 'checked' : ''} />
-              <span class="small">Besuchte Live-Vorlesungen aus dem KIT-Kalender automatisch als Vorlesung / Produktiv verbuchen</span>
+              <span class="small">Besuchte Live-Vorlesungen aus dem Stundenplan automatisch als Vorlesung / Produktiv verbuchen</span>
             </label>
             <details style="padding:8px 10px;border-radius:var(--radius-xs);background:var(--bg-soft);border:1px solid var(--border);">
               <summary class="xs muted" style="cursor:pointer;font-weight:580;">Erweiterte Parameter (Zählregel, Koffein-Limit, Start-Puffer &amp; Anki-Minimum)</summary>
@@ -171,7 +171,7 @@ export function renderMoreView(root, ctx) {
           <div class="card-header">
             <h2 class="card-title">${icon('cloud', 15)} GitHub Gist Cloud-Sync (Win 11 ↔ Pixel 9a)</h2>
             <div class="row" style="gap:6px;">
-              <span class="pill">App v22</span>
+              <span class="pill">App v23</span>
               <span class="pill ${store.secrets.lastSyncStatus === 'ok' ? 'kit' : store.secrets.lastSyncStatus === 'err' ? 'danger' : ''}">
                 ${store.secrets.lastSyncAt ? `Sync ${toTimeStr(new Date(store.secrets.lastSyncAt))}` : 'Lokal'}
               </span>
@@ -307,6 +307,7 @@ export function renderMoreView(root, ctx) {
     store.state.theme = root.querySelector('#s-theme').value;
     store.state.autoLogLectures = root.querySelector('#s-autolec').checked;
     store.state.planningPrefs = {
+      ...(store.state.planningPrefs || {}),
       defaultWakeFreeDay: root.querySelector('#s-wakefree').value || '10:00',
       freeDayStartOffsetMin: Math.max(0, Number(root.querySelector('#s-offset').value) || 0),
       sundayFree: root.querySelector('#s-sunfree').checked,
@@ -726,7 +727,7 @@ export function renderMoreView(root, ctx) {
     const f = e.target.files?.[0];
     if (!f) return;
     const res = syncModulesFromIcs(store, await f.text());
-    toast(`KIT-Kalender geladen (${res.totalEvents} Serientermine).`, 'ok');
+    toast(`Stundenplan geladen (${res.totalEvents} Serientermine).`, 'ok');
   });
 
   root.querySelector('#btn-save-anki')?.addEventListener('click', () => {

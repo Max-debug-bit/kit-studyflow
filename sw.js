@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kit-studyflow-v22';
+const CACHE_NAME = 'studyflow-v23';
 const ASSETS = [
   './',
   './index.html',
@@ -17,6 +17,7 @@ const ASSETS = [
   './js/charts.js',
   './js/views/today.js',
   './js/views/week.js',
+  './js/views/week-calendar.js',
   './js/views/planner.js',
   './js/views/stats.js',
   './js/views/more.js'

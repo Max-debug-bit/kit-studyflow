@@ -195,10 +195,12 @@ export function createDefaultState() {
       d_caf: false,
       d_wake: false,
       d_ent: false,
-      tdt: false
+      tdt: false,
+      weekViewMode: 'list', // 'list' | 'calendar'
+      weekPensumOpen: true
     },
 
-    // KIT StudyFlow extensions (schemaVersion 2)
+    // StudyFlow extensions (schemaVersion 2)
     schemaVersion: 2,
     theme: 'dark',  // 'dark' (pure black) | 'light' | 'auto'
     autoLogLectures: true,
@@ -207,6 +209,7 @@ export function createDefaultState() {
     restDays: {},          // { 'YYYY-MM-DD': true } manual rest days protecting streak (#1)
     ankiDoneDays: {},      // { 'YYYY-MM-DD': true|false } manual daily Anki check-off (even when cards remain)
     autopilotHandled: {},  // { [uid]: timestamp } already accepted or dismissed autopilot suggestions
+    workloadDismissed: {}, // { [originKey]: timestamp } dismissed weekly expected workload items
     mapMeta: {},           // { [mapName]: { [key]: timestamp } } per-key conflict resolution for Gist sync
     deletedIds: {},        // { [id]: timestamp } tombstones for conflict-safe 2-way Gist merge
     customEvents: [],      // { id, title, shortName, recurrence, weekday, date, start, end, eventType, liveReviewMinutes, location, updatedAt }
@@ -246,7 +249,8 @@ export function createDefaultState() {
       freeDayStartOffsetMin: 45,
       sundayFree: true,
       sundayRestProtectsStreak: true,
-      restDayMinMinutes: 30
+      restDayMinMinutes: 30,
+      estBasis: 'custom' // 'custom' | 'avg' | 'p75'
     },
     ai: {
       apiKey: '',
@@ -420,6 +424,7 @@ class Store {
       restDays: { ...(data.restDays || {}) },
       ankiDoneDays: { ...(data.ankiDoneDays || {}) },
       autopilotHandled: { ...(data.autopilotHandled || {}) },
+      workloadDismissed: { ...(data.workloadDismissed || {}) },
       mapMeta: JSON.parse(JSON.stringify(data.mapMeta || {})),
       deletedIds: { ...(data.deletedIds || {}) },
       dayNotes: { ...(data.dayNotes || {}) },
@@ -1559,7 +1564,32 @@ class Store {
     return bestScore >= 5 ? best : null;
   }
 
-  getCalibratedTaskCatalog() {
+  getEstBasis() {
+    const b = this.state.planningPrefs?.estBasis;
+    return ['custom', 'avg', 'p75'].includes(b) ? b : 'custom';
+  }
+
+  setEstBasis(basis) {
+    if (!['custom', 'avg', 'p75'].includes(basis)) return;
+    if (!this.state.planningPrefs) this.state.planningPrefs = {};
+    this.state.planningPrefs.estBasis = basis;
+    this.state.settingsUpdatedAt = Date.now();
+    this.save();
+  }
+
+  resolveCatalogMinutes(cat, basisOverride = null) {
+    if (!cat) return 45;
+    const basis = basisOverride || this.getEstBasis();
+    const customMin = Math.max(5, Number(cat.customMin ?? cat.defaultMin) || 45);
+    const p75Min = Number(cat.p75RealMin ?? cat.upperRealMin) || 0;
+    const avgMin = Number(cat.avgRealMin) || 0;
+    if (basis === 'p75' && p75Min > 0) return p75Min;
+    if (basis === 'avg' && avgMin > 0) return avgMin;
+    return customMin;
+  }
+
+  getCalibratedTaskCatalog(basisOverride = null) {
+    const basis = basisOverride || this.getEstBasis();
     const catalog = this.state.taskCatalog || [];
     const samplesById = {};
     for (const c of catalog) samplesById[c.id] = [];
@@ -1582,20 +1612,23 @@ class Store {
     return catalog.map((c) => {
       const samples = samplesById[c.id] || [];
       const sampleCount = samples.length;
+      const customMin = Math.max(5, Number(c.defaultMin) || 45);
       const avgRealMin = sampleCount > 0
         ? Math.round(samples.reduce((s, v) => s + v, 0) / sampleCount)
         : 0;
       const upperRealMin = sampleCount > 0 ? this._calcUpperEndMin(samples) : 0;
       const calibrated = sampleCount >= 2;
-      const effectiveMin = calibrated ? upperRealMin : Math.max(5, Number(c.defaultMin) || 45);
-      return {
+      const enriched = {
         ...c,
+        customMin,
         sampleCount,
         avgRealMin,
+        p75RealMin: upperRealMin,
         upperRealMin,
-        calibrated,
-        effectiveMin
+        calibrated
       };
+      enriched.effectiveMin = this.resolveCatalogMinutes(enriched, basis);
+      return enriched;
     });
   }
 
@@ -2080,7 +2113,7 @@ class Store {
     const weekDiff = st.thisWeek - st.lastWeek;
 
     const lines = [
-      `# KIT StudyFlow – Studienbericht (${fmtDateShort(todayStr)})`,
+      `# StudyFlow – Studienbericht (${fmtDateShort(todayStr)})`,
       '',
       '## 1. Kern-Kennzahlen',
       `- **Lernzeit gesamt:** ${fmtHours(st.totalLearn)} (davon Anki: ${fmtMin(st.totalAnki)})`,

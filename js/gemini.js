@@ -240,11 +240,15 @@ export function buildPlanningContext(weekOffset = 0) {
       planungsRegel: 'Tägliche Anki-Reviews werden NICHT als normale Todo-Punkte in items geplant. Wichtig: Der Student macht NICHT zwingend jeden Tag ALLE fälligen Karten! Wenn ankiFuerHeuteAbgehakt === true, sind heute 0 Min. Anki mehr offen (egal wie viele Karten noch in Anki liegen). Sonst ein realistisches Tagespensum im Budget reservieren (orientiert an taeglicherZeitpufferFolgetageMin bzw. alleFaelligenKartenMin wenn kleiner).'
     },
     modulRegeln: moduleRules,
+    aktiveZeitbasis: store.getEstBasis(),
     aufgabenKatalog: calCatalog.map((c) => ({
       catalogId: c.id,
       fach: c.subject,
       titel: c.title,
       aktiveDauerMin: c.effectiveMin,
+      eigeneRichtzeitMin: c.customMin,
+      ...(c.avgRealMin ? { echterSchnittMin: c.avgRealMin } : {}),
+      ...(c.p75RealMin ? { p75Min: c.p75RealMin } : {}),
       ...(c.notes ? { notiz: c.notes } : {})
     })),
     uniTermineDieseWoche: weekUni,

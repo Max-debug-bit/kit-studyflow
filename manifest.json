@@ -1,7 +1,7 @@
 {
-  "name": "KIT StudyFlow",
+  "name": "StudyFlow",
   "short_name": "StudyFlow",
-  "description": "Minimalistischer Uni-Planer & Fokus-Tracker für dein KIT-Studium.",
+  "description": "Minimalistischer Uni-Planer, Wochenkalender & Fokus-Tracker für dein Studium.",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",

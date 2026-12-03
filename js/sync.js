@@ -459,6 +459,7 @@ export function mergeStates(localRaw, remoteRaw) {
     restDays: mergeTimestampedMap('restDays'),
     ankiDoneDays: mergeTimestampedMap('ankiDoneDays'),
     autopilotHandled: mergeMap(secondary.autopilotHandled, primary.autopilotHandled),
+    workloadDismissed: mergeTimestampedMap('workloadDismissed'),
     dayNotes: mergeTimestampedMap('dayNotes'),
     mapMeta: mergedMapMeta,
     modules,
@@ -496,7 +497,7 @@ export async function createPrivateGist() {
     cache: 'no-store',
     headers: authHeaders(token),
     body: JSON.stringify({
-      description: 'KIT StudyFlow – Privater Cloud-Sync (Fokus-Tracker & Wochenplan)',
+      description: 'StudyFlow – Privater Cloud-Sync (Fokus-Tracker & Wochenplan)',
       public: false,
       files
     })

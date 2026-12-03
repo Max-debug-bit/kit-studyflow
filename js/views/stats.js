@@ -274,7 +274,7 @@ export function renderStatsView(root, { toast } = {}) {
               `;
             }).join('')}
           </div>
-        ` : '<div class="xs muted">Importiere deinen KIT-Kalender (.ics) oder synchronisiere Anki, um deine investierte Zeit pro Fach zu sehen.</div>'}
+        ` : '<div class="xs muted">Importiere deinen Stundenplan (.ics) oder synchronisiere Anki, um deine investierte Zeit pro Fach zu sehen.</div>'}
       </section>
 
       <!-- 3. Verlauf (14 / 30 / 90 Tage) -->

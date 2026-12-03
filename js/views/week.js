@@ -1,4 +1,6 @@
-// Tab 2: "Wochenplan" – Uni-Plan Checklist + Vormerken + Offener Rückstand + Eigene feste Termine + 1-Klick-Termin-Overrides + KIT Modul-Regeln
+// Tab 2: "Wochenplan" – Selbstbestimmte Wochenplanung (Liste <-> 7-Spalten-Kalender),
+// Wochen-Pensum aus Stundenplan, Zeitbasis-Umschalter (Eigene | Ø | P75),
+// getrennte Vorlesungs- vs. Lernzeit, nicht-wöchentliche Termine (Workshops) & Aufgaben-Katalog.
 
 import {
   store,
@@ -9,18 +11,15 @@ import {
   fmtMin,
   WEEKDAYS_DE,
   parseDateStr,
+  pad2,
   escapeHtml as esc
 } from '../store.js';
 import {
   reconcileBacklogStatus,
-  getAutopilotSuggestions,
-  acceptAutopilotSuggestion,
-  dismissAutopilotSuggestion,
   addBacklogItem,
   toggleBacklogDone,
   deleteBacklogItem,
   scheduleBacklogToDay,
-  getChecklistForDay,
   addChecklistItem,
   toggleChecklistItem,
   updateChecklistItem,
@@ -33,15 +32,25 @@ import {
   addReminder,
   toggleReminder,
   deleteReminder,
-  addCustomEvent,
+  upsertCustomEvent,
   deleteCustomEvent,
   setEventOverride,
   getDayLectures,
   getDayUniSummaryLabel,
+  getDayTimeBreakdownForPlan,
+  getWeeklyExpectedWorkload,
+  scheduleWorkloadItemToDay,
+  dismissWeeklyWorkloadItem,
+  restoreWeeklyWorkloadItem,
   setLectureAttendance,
   applySemesterScanResult,
   exportWeekChecklistAsText
 } from '../checklist.js';
+import {
+  renderWeekCalendarHtml,
+  bindWeekCalendarInteractions,
+  formatTimeRangeFromMinutes
+} from './week-calendar.js';
 import {
   scanSemesterPlanImage,
   buildSemesterScanBridgePrompt,
@@ -57,56 +66,121 @@ export function getActiveWeekOffset() {
   return weekOffset;
 }
 
+function renderTimeBadgesHtml({ customMin, avgRealMin, p75RealMin, sampleCount, basis }) {
+  const parts = [
+    `<span class="pensum-time-tag ${basis === 'custom' || (!avgRealMin && !p75RealMin) ? 'is-active' : ''}" title="Deine eigene Richtzeit">Eigene ${customMin}m</span>`
+  ];
+  if (avgRealMin > 0) {
+    parts.push(`<span class="pensum-time-tag ${basis === 'avg' ? 'is-active' : ''}" title="Echter Durchschnitt aus ${sampleCount} Sessions">Ø ${avgRealMin}m</span>`);
+  }
+  if (p75RealMin > 0) {
+    parts.push(`<span class="pensum-time-tag ${basis === 'p75' ? 'is-active' : ''}" title="Oberes Ende (P75-Puffer) aus ${sampleCount} Sessions">P75 ${p75RealMin}m</span>`);
+  }
+  return `<span class="pensum-times">${parts.join('')}</span>`;
+}
+
+function formatCustomEventSchedule(c) {
+  if (c.recurrence === 'weekly') return `Jeden ${WEEKDAYS_DE[c.weekday]}`;
+  if (c.recurrence === 'biweekly') return `14-tägig ab ${fmtDateShort(c.anchorDate || c.date)}`;
+  if (c.recurrence === 'dates') {
+    const arr = Array.isArray(c.dates) ? c.dates : [];
+    if (!arr.length) return 'Einzeltermine';
+    const shown = arr.slice(0, 4).map(fmtDateShort).join(', ');
+    return arr.length > 4 ? `${shown} (+${arr.length - 4})` : shown;
+  }
+  return c.date ? fmtDateShort(c.date) : 'Einmalig';
+}
+
 export function renderWeekView(root, { toast, navigate, openModal, closeModal, promptLogFromChecklist }) {
-  const today = toDateStr();
+  const now = new Date();
+  const today = toDateStr(now);
   reconcileBacklogStatus({ todayStr: today });
 
   const monday = addDays(getMondayOfWeek(today), weekOffset * 7);
   const sunday = addDays(monday, 6);
+  const estBasis = store.getEstBasis();
+  const viewMode = store.state.ui?.weekViewMode === 'calendar' ? 'calendar' : 'list';
   const modules = Object.values(store.state.modules).sort((a, b) => a.shortName.localeCompare(b.shortName));
   const reminders = store.state.reminders || [];
   const backlog = store.state.backlog || [];
   const customEvents = store.state.customEvents || [];
-  const calibratedCatalog = store.getCalibratedTaskCatalog();
+  const calibratedCatalog = store.getCalibratedTaskCatalog(estBasis);
+  const minAnki = Math.max(10, Number(store.state.anki?.minDailyAnkiMin) || 30);
 
   const days = [];
+  let weekUniTotalMin = 0;
+  let weekOpenLearnMin = 0;
+
   for (let i = 0; i < 7; i++) {
     const d = addDays(monday, i);
     const wd = WEEKDAYS_DE[parseDateStr(d).getDay()].toUpperCase();
-    const lectures = getDayLectures(d);
-    const autoUni = getDayUniSummaryLabel(d, lectures);
-    const note = store.state.dayNotes?.[d] || autoUni || (lectures.filter((l) => !l.cancelled).length === 0 ? 'Frei' : '');
-    const items = getChecklistForDay(d);
-    const openMin = items.filter((x) => !x.done).reduce((s, x) => s + estimateChecklistItemMinutes(x, calibratedCatalog), 0);
-    days.push({ d, wd, note, lectures, items, openMin });
+    const bd = getDayTimeBreakdownForPlan(d, calibratedCatalog, estBasis, now);
+    const autoUni = getDayUniSummaryLabel(d, bd.lectures);
+    const note = store.state.dayNotes?.[d] || autoUni || (bd.lectures.filter((l) => !l.cancelled).length === 0 ? 'Frei' : '');
+    weekUniTotalMin += bd.uniTotalMin;
+    weekOpenLearnMin += bd.openLearnMin;
+    days.push({
+      d,
+      wd,
+      note,
+      lectures: bd.lectures,
+      items: bd.items,
+      uniTotalMin: bd.uniTotalMin,
+      uniRemainingMin: bd.uniRemainingMin,
+      openLearnMin: bd.openLearnMin,
+      doneLearnMin: bd.doneLearnMin
+    });
   }
 
+  const workload = getWeeklyExpectedWorkload(monday, { catalog: calibratedCatalog, estBasis });
+  const pensumOpen = store.state.ui?.weekPensumOpen !== false && workload.openItems.length > 0;
   const openBacklogCount = backlog.filter((b) => b.status === 'open' || b.status === 'overdue').length;
-  const autopilot = getAutopilotSuggestions();
   const calibration = store.getCalibrationSummary();
   const calByMod = {};
   for (const c of calibration.byModule) {
     if (c.suggestAdjust) calByMod[c.modId] = c;
   }
 
+  const basisLabels = {
+    custom: 'Deine eigenen Richtzeiten',
+    avg: 'Echter Durchschnitt (Ø)',
+    p75: 'Oberes Ende (P75-Puffer)'
+  };
+
   root.innerHTML = `
-    <div class="page-header">
+    <div class="page-header" style="gap:10px;">
       <div>
-        <h1 class="page-title">Uni-Plan · ${fmtDateShort(monday)}–${fmtDateShort(sunday)}</h1>
-        <div class="small muted">Checkliste pro Tag · ${store.state.icsRaw ? `${modules.length} KIT-Fächer` : 'Kein .ics geladen'} · ${openBacklogCount} im Rückstand</div>
+        <h1 class="page-title">Wochenplan · ${fmtDateShort(monday)}–${fmtDateShort(sunday)}</h1>
+        <div class="small muted">Du planst selbst · ${store.state.icsRaw ? `${modules.length} Fächer` : 'Kein .ics geladen'} · Zeitbasis: ${basisLabels[estBasis]}</div>
       </div>
-      <div class="row" style="gap:6px;">
-        <button class="btn btn-sm" id="wk-prev" title="Vorherige Woche">${icon('arrowLeft', 14)}</button>
-        <button class="btn btn-sm" id="wk-now">Diese Woche</button>
-        <button class="btn btn-sm" id="wk-next" title="Nächste Woche">${icon('arrowRight', 14)}</button>
-        <button class="btn btn-sm btn-primary" id="wk-ai-plan">${icon('spark', 14)} KI-Planer</button>
+      <div class="row" style="gap:6px;flex-wrap:wrap;">
+        <div class="row" style="gap:4px;">
+          <button class="btn btn-sm" id="wk-prev" title="Vorherige Woche">${icon('arrowLeft', 14)}</button>
+          <button class="btn btn-sm" id="wk-now">Heute</button>
+          <button class="btn btn-sm" id="wk-next" title="Nächste Woche">${icon('arrowRight', 14)}</button>
+        </div>
+
+        <div class="segmented" role="group" aria-label="Plan-Ansicht">
+          <button type="button" data-wk-view="list" class="${viewMode === 'list' ? 'active' : ''}">${icon('list', 13)} Liste</button>
+          <button type="button" data-wk-view="calendar" class="${viewMode === 'calendar' ? 'active' : ''}">${icon('calendar', 13)} Kalender</button>
+        </div>
+
+        <div class="segmented" role="group" aria-label="Zeitbasis für Planung" title="Umschalten zwischen deiner eigenen Richtzeit, echtem Durchschnitt (Ø) und P75-Puffer">
+          <button type="button" data-est-basis="custom" class="${estBasis === 'custom' ? 'active' : ''}">Eigene</button>
+          <button type="button" data-est-basis="avg" class="${estBasis === 'avg' ? 'active' : ''}">Ø</button>
+          <button type="button" data-est-basis="p75" class="${estBasis === 'p75' ? 'active' : ''}">P75</button>
+        </div>
+
+        <button class="btn btn-sm btn-primary" id="wk-quick-event">${icon('plus', 13)} Termin</button>
+        <button class="btn btn-sm" id="wk-jump-catalog">${icon('layers', 13)} Katalog</button>
+
         <div class="menu-wrap">
           <button class="btn btn-sm" id="wk-tools-btn" aria-haspopup="true" aria-expanded="false">${icon('sliders', 13)} Tools</button>
           <div class="menu-pop hidden" id="wk-tools-menu" role="menu">
             <button type="button" class="menu-item" id="wk-scan-sem">${icon('video', 14)} Semesterplan scannen</button>
             <button type="button" class="menu-item" id="wk-copy-text">${icon('copy', 14)} Checkliste kopieren</button>
             <label class="menu-item" style="cursor:pointer;">
-              ${icon('upload', 14)} KIT-Kalender (.ics) laden
+              ${icon('upload', 14)} Stundenplan (.ics) laden
               <input type="file" accept=".ics,text/calendar" id="wk-ics-upload-menu" class="hidden" />
             </label>
           </div>
@@ -117,7 +191,7 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
     <div class="stack">
       ${!store.state.icsRaw ? `
         <div class="banner info">
-          <span><strong>KIT-Stundenplan laden:</strong> Importiere deine <code>.ics</code>-Datei aus dem KIT-Campus-Portal.</span>
+          <span><strong>Stundenplan laden:</strong> Importiere deine <code>.ics</code>-Datei aus dem Campus-Portal.</span>
           <label class="btn btn-sm btn-primary" style="cursor:pointer;">
             ${icon('upload', 14)} .ics laden
             <input type="file" accept=".ics,text/calendar" id="wk-ics-upload" class="hidden" />
@@ -125,138 +199,248 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
         </div>
       ` : ''}
 
-      <!-- 1. 7-Day Uni-Plan Checkliste (Drag & Drop + 1-Klick Verschieben) -->
-      <section class="checklist-section">
-        ${days.map((day) => {
-          const isToday = day.d === today;
-          return `
-            <div class="day-drop-zone" data-drop-day="${day.d}" style="margin-bottom:18px;">
-              <div class="day-divider ${isToday ? 'is-today' : ''}">
-                <div class="day-divider-left">
-                  <span class="day-divider-title">${day.wd}, ${fmtDateShort(day.d)}${isToday ? ' (HEUTE)' : ''}</span>
-                  <span class="day-divider-meta" data-edit-note="${day.d}" style="cursor:pointer;" title="Tages-Hinweis bearbeiten">
-                    ${day.note ? `| ${esc(day.note)}` : '| + Hinweis'}
-                  </span>
-                  ${day.openMin > 0 ? `<span class="xs soft mono">· ~${fmtMin(day.openMin)} offen</span>` : ''}
-                </div>
-                <button class="btn btn-xs btn-ghost" data-add-day="${day.d}">${icon('plus', 12)} Punkt</button>
-              </div>
+      <!-- Getrennte Wochen-Zeitbilanz: Vorlesungen vs. Lernzeit vs. Noch offen -->
+      <div class="week-summary-strip">
+        <div class="row" style="gap:8px;flex-wrap:wrap;">
+          <span class="pill prod mono" title="Summe aller Live-Vorlesungen, Übungen & Workshops dieser Woche">Vorlesungen / Uni: ${fmtMin(weekUniTotalMin)}</span>
+          <span class="pill learn mono" title="Offene eingeplante Lern-, Video- & HA-Zeit dieser Woche">Lernzeit offen: ~${fmtMin(weekOpenLearnMin)}</span>
+          ${workload.openItems.length > 0 ? `<span class="pill mono" title="Noch nicht auf Wochentage verteilt">Noch zu verteilen: ~${fmtMin(workload.totalOpenMin)} (${workload.openItems.length})</span>` : '<span class="pill kit mono">Wochen-Pensum komplett verteilt</span>'}
+        </div>
+        <span class="xs soft mono">Anki-Puffer: ~${minAnki}m/Tag</span>
+      </div>
 
-              ${day.lectures.length ? `
-                <div class="row" style="margin-bottom:8px;gap:6px;">
-                  ${day.lectures.map((l) => {
-                    const cls = l.cancelled ? 'danger' : l.mode === 'video' ? 'purple' : l.attended ? 'prod' : '';
-                    const suffix = l.cancelled
-                      ? ' · Fällt aus'
-                      : l.mode === 'video'
-                        ? ' · Video'
-                        : l.typeOverride === 'exercise'
-                          ? ' · Übung'
-                          : l.typeOverride === 'lecture'
-                            ? ' · VL'
-                            : l.attended
-                              ? ' · Besucht'
-                              : '';
-                    return `
-                      <span class="pill ${cls} ${l.cancelled ? 'strike' : ''}" style="cursor:pointer;"
-                        data-lec-open="${esc(l.uid)}" data-lec-date="${day.d}"
-                        title="Klicken: Anwesenheit oder Termin-Typ (VL / Übung / Fällt aus) ändern">
-                        ${l.mode === 'video' ? icon('video', 11) : icon('building', 11)}
-                        ${esc(l.shortName)} ${l.start}–${l.end}${suffix}
-                      </span>
-                    `;
-                  }).join('')}
-                </div>
-              ` : ''}
-
-              <div class="check-list">
-                ${day.items.map((it) => {
-                  const est = estimateChecklistItemMinutes(it, calibratedCatalog);
-                  const logged = Math.max(0, Number(it.loggedMin) || 0);
-                  const remEst = logged > 0 && est > logged ? est - logged : est;
-                  return `
-                  <div class="check-item ${it.done ? 'done' : ''}" draggable="true" data-drag-chk="${esc(it.id)}">
-                    <div class="check-item-main" data-chk-toggle="${esc(it.id)}">
-                      <span class="check-box">${it.done ? icon('check', 12) : ''}</span>
-                      <div class="row" style="gap:8px;flex:1;">
-                        ${it.timeLabel ? `<span class="check-time">${esc(it.timeLabel)}</span>` : ''}
-                        <span class="check-text">${esc(it.title)}</span>
-                        ${logged > 0 ? `<span class="pill learn mono" title="Bereits teilgeloggte Lernzeit">${!it.done && est > 0 && logged < est ? `${logged}m / ~${est}m` : `${logged}m geloggt`}</span>` : (!it.done && est > 0 ? `<span class="xs soft mono">~${fmtMin(est)}</span>` : '')}
-                        ${it.kind === 'a' ? '<span class="pill anki">Anki</span>' : ''}
-                        ${it.backlogId ? '<span class="pill">Rückstand</span>' : ''}
-                        ${it.pulledFromDate && it.pulledFromDate > it.d ? '<span class="pill kit">Vorgezogen</span>' : ''}
+      <!-- 1. Wochen-Pensum (deterministische Übersicht aus Stundenplan & Rückstand) -->
+      <section class="card ${pensumOpen ? '' : 'collapsed'}" id="week-pensum-card">
+        <button type="button" class="collapsible-header" id="btn-toggle-pensum">
+          <h2 class="card-title">
+            ${icon('target', 15)} Wochen-Pensum (aus Stundenplan &amp; Rückstand)
+            ${workload.openItems.length > 0
+              ? `<span class="pill learn">${workload.openItems.length} offen · ~${fmtMin(workload.totalOpenMin)}</span>`
+              : `<span class="pill kit">Alles eingeplant (${workload.scheduledItems.length})</span>`}
+          </h2>
+          <span class="chevron">${icon('chevron', 16)}</span>
+        </button>
+        <div class="collapsible-body">
+          ${workload.openItems.length ? `
+            <p class="xs muted" style="margin:0 0 10px;">
+              Das fällt diese Woche laut deinem Stundenplan, deinen Modul-Regeln und deinem Rückstand an. Klicke rechts auf einen Wochentag (<strong>Mo–So</strong>) oder ziehe einen Punkt direkt in die Liste / den Kalender:
+            </p>
+            <div class="stack-sm" style="gap:7px;">
+              ${workload.openItems.map((it) => {
+                const badgeCls = it.sourceType === 'video' ? 'purple' : it.sourceType === 'homework' ? 'gold' : it.sourceType === 'backlog' ? 'danger' : 'learn';
+                const badgeTxt = it.sourceType === 'video' ? 'Video' : it.sourceType === 'homework' ? 'HA' : it.sourceType === 'backlog' ? 'Rückstand' : 'Nacharbeit';
+                return `
+                  <div class="pensum-row" draggable="true" data-drag-wl="${esc(it.originKey)}" data-wl-dur="${it.estMin}">
+                    <div style="min-width:200px;flex:1;">
+                      <div class="row" style="gap:6px;flex-wrap:wrap;">
+                        <span class="pill ${badgeCls}">${badgeTxt}</span>
+                        <strong class="small">${esc(it.title)}</strong>
+                      </div>
+                      <div class="row" style="gap:8px;margin-top:4px;flex-wrap:wrap;">
+                        ${renderTimeBadgesHtml({ customMin: it.customMin, avgRealMin: it.avgRealMin, p75RealMin: it.p75RealMin, sampleCount: it.sampleCount, basis: estBasis })}
+                        <span class="xs soft">${esc(it.reason)}</span>
                       </div>
                     </div>
-                    <div class="check-actions">
-                      <span class="desktop-only" style="gap:4px;align-items:center;">
-                        ${!it.done ? `<button class="btn btn-xs" data-chk-partial="${esc(it.id)}" title="Teilzeit loggen (Aufgabe bleibt offen)">+ Zeit</button>` : ''}
-                        ${!it.done ? `<button class="btn btn-xs btn-ghost" data-chk-shift="${esc(it.id)}" data-delta="-1" title="1 Tag vorziehen">${icon('arrowLeft', 12)}</button>` : ''}
-                        ${!it.done ? `<button class="btn btn-xs btn-ghost" data-chk-shift="${esc(it.id)}" data-delta="1" title="1 Tag nach hinten">${icon('arrowRight', 12)}</button>` : ''}
-                        ${!it.done ? `<button class="btn btn-xs btn-ghost" data-chk-timer="${esc(it.id)}" data-kind="${esc(it.kind)}" data-dur="${remEst || 45}" title="Timer starten">${icon('play', 12)}</button>` : ''}
-                        <button class="btn btn-xs btn-ghost" data-chk-edit="${esc(it.id)}" title="Bearbeiten / Auf anderen Tag legen">${icon('edit', 12)}</button>
-                        <button class="btn btn-xs btn-ghost" data-chk-del="${esc(it.id)}" title="Löschen">${icon('x', 13)}</button>
-                      </span>
-                      <button type="button" class="btn btn-xs btn-ghost mobile-only" data-chk-menu="${esc(it.id)}" aria-label="Aktionen">•••</button>
+                    <div class="row" style="gap:6px;flex-wrap:nowrap;">
+                      <div class="day-assign-bar">
+                        ${days.map((day) => `
+                          <button type="button" class="day-assign-btn ${day.d === today ? 'is-today' : ''}"
+                            data-wl-assign="${esc(it.originKey)}" data-wl-day="${day.d}"
+                            title="Auf ${day.wd} (${fmtDateShort(day.d)}) legen · aktuell Uni ${fmtMin(day.uniTotalMin)}, Lernen ~${fmtMin(day.openLearnMin)}">${day.wd}</button>
+                        `).join('')}
+                      </div>
+                      ${it.sourceType !== 'backlog' ? `<button type="button" class="btn btn-xs btn-ghost" data-wl-dismiss="${esc(it.originKey)}" title="Für diese Woche ausblenden">${icon('x', 12)}</button>` : ''}
                     </div>
                   </div>
                 `;
-                }).join('') || `<div class="xs soft" style="padding:4px 10px;">Keine Checklisten-Punkte<span class="desktop-only"> (Todo hierher ziehen zum Verschieben)</span></div>`}
-              </div>
+              }).join('')}
             </div>
-          `;
-        }).join('')}
+          ` : `
+            <div class="xs muted">
+              ${workload.items.length
+                ? 'Alle voraussichtlichen Aufgaben dieser Woche sind bereits auf Tage verteilt oder erledigt.'
+                : 'Für diese Woche wurden keine automatischen Aufgaben aus dem Stundenplan erkannt. Prüfe ggf. deine Modul-Regeln oder lade eine .ics-Datei.'}
+            </div>
+          `}
 
-        <!-- VORMERKEN -->
-        <div style="margin-top:8px;">
-          <div class="day-divider">
-            <div class="day-divider-left">
-              <span class="day-divider-title">${icon('bookmark', 13)} VORMERKEN</span>
-            </div>
-          </div>
-          <div class="check-list">
-            ${reminders.map((r) => `
-              <div class="check-item ${r.done ? 'done' : ''}">
-                <div class="check-item-main" data-rem-toggle="${esc(r.id)}">
-                  <span class="check-box">${r.done ? icon('check', 12) : ''}</span>
-                  <span class="check-text">${esc(r.text)}</span>
-                </div>
-                <button class="btn btn-xs btn-ghost" data-rem-del="${esc(r.id)}">${icon('x', 13)}</button>
+          ${(workload.scheduledItems.length || workload.dismissedItems.length) ? `
+            <details style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border);">
+              <summary class="xs muted" style="cursor:pointer;">
+                Bereits verteilt (${workload.scheduledItems.length})${workload.dismissedItems.length ? ` · Ausgeblendet (${workload.dismissedItems.length})` : ''}
+              </summary>
+              <div class="stack-sm" style="margin-top:8px;gap:6px;">
+                ${workload.scheduledItems.map((it) => `
+                  <div class="pensum-row is-scheduled">
+                    <div class="row" style="gap:6px;">
+                      <span class="pill kit">${it.status === 'done' ? '✓ Erledigt' : `✓ ${WEEKDAYS_DE[parseDateStr(it.scheduledDate).getDay()]} ${fmtDateShort(it.scheduledDate)}`}</span>
+                      <span class="small">${esc(it.title)}</span>
+                      ${it.scheduledTimeLabel ? `<span class="xs mono muted">${esc(it.scheduledTimeLabel)}</span>` : ''}
+                    </div>
+                    <span class="xs mono soft">~${fmtMin(it.estMin)}</span>
+                  </div>
+                `).join('')}
+                ${workload.dismissedItems.map((it) => `
+                  <div class="pensum-row is-scheduled">
+                    <span class="small muted">${esc(it.title)}</span>
+                    <button type="button" class="btn btn-xs" data-wl-restore="${esc(it.originKey)}">Wieder einblenden</button>
+                  </div>
+                `).join('')}
               </div>
-            `).join('') || '<div class="xs soft" style="padding:4px 10px;">Keine vorgemerkten Termine.</div>'}
-          </div>
-          <form id="rem-form" class="row" style="margin-top:10px;">
-            <input type="text" id="rem-input" class="input" style="flex:1;" placeholder="Vormerken (z. B. MKL-Workshop Block 4: Mi 14:00–15:30 am 02.12., 13.01. & 03.02.)..." required />
-            <button type="submit" class="btn btn-sm">${icon('plus', 14)} Vormerken</button>
-          </form>
+            </details>
+          ` : ''}
         </div>
       </section>
 
-      <!-- 2. Offener Rückstand (Altlasten-Speicher) & Eigene feste Termine -->
+      <!-- 2. Hauptansicht: Entweder 7-Spalten-Kalender ODER 7-Tage-Checkliste -->
+      ${viewMode === 'calendar' ? renderWeekCalendarHtml({ days, calibratedCatalog, estBasis, today, now }) : `
+        <section class="checklist-section">
+          ${days.map((day) => {
+            const isToday = day.d === today;
+            const uniLabel = isToday && day.uniRemainingMin > 0 && day.uniRemainingMin < day.uniTotalMin
+              ? `Uni ${fmtMin(day.uniTotalMin)} (noch ${fmtMin(day.uniRemainingMin)})`
+              : `Uni ${fmtMin(day.uniTotalMin)}`;
+            return `
+              <div class="day-drop-zone" data-drop-day="${day.d}" style="margin-bottom:18px;">
+                <div class="day-divider ${isToday ? 'is-today' : ''}">
+                  <div class="day-divider-left" style="flex-wrap:wrap;gap:6px;">
+                    <span class="day-divider-title">${day.wd}, ${fmtDateShort(day.d)}${isToday ? ' (HEUTE)' : ''}</span>
+                    <span class="day-divider-meta" data-edit-note="${day.d}" style="cursor:pointer;" title="Tages-Hinweis bearbeiten">
+                      ${day.note ? `| ${esc(day.note)}` : '| + Hinweis'}
+                    </span>
+                    ${day.uniTotalMin > 0 ? `<span class="pill prod mono" style="font-size:0.7rem;" title="Live-Vorlesungen, Übungen & Workshops">${uniLabel}</span>` : ''}
+                    ${day.openLearnMin > 0 ? `<span class="pill learn mono" style="font-size:0.7rem;" title="Offene Lern-, Video- & HA-Zeit">Lernen ~${fmtMin(day.openLearnMin)} offen</span>` : ''}
+                  </div>
+                  <button class="btn btn-xs btn-ghost" data-add-day="${day.d}">${icon('plus', 12)} Punkt</button>
+                </div>
+
+                ${day.lectures.length ? `
+                  <div class="row" style="margin-bottom:8px;gap:6px;">
+                    ${day.lectures.map((l) => {
+                      const cls = l.cancelled ? 'danger' : l.mode === 'video' ? 'purple' : l.effectiveType === 'workshop' ? 'kit' : l.attended ? 'prod' : '';
+                      const suffix = l.cancelled
+                        ? ' · Fällt aus'
+                        : l.mode === 'video'
+                          ? ' · Video'
+                          : l.effectiveType === 'workshop'
+                            ? ' · Workshop'
+                            : l.typeOverride === 'exercise'
+                              ? ' · Übung'
+                              : l.typeOverride === 'lecture'
+                                ? ' · VL'
+                                : l.attended
+                                  ? ' · Besucht'
+                                  : '';
+                      return `
+                        <span class="pill ${cls} ${l.cancelled ? 'strike' : ''}" style="cursor:pointer;"
+                          data-lec-open="${esc(l.uid)}" data-lec-date="${day.d}"
+                          title="Klicken: Anwesenheit, Termin-Typ oder eigenen Termin bearbeiten">
+                          ${l.mode === 'video' ? icon('video', 11) : icon('building', 11)}
+                          ${esc(l.shortName)} ${l.start}–${l.end}${suffix}
+                        </span>
+                      `;
+                    }).join('')}
+                  </div>
+                ` : ''}
+
+                <div class="check-list">
+                  ${day.items.map((it) => {
+                    const est = estimateChecklistItemMinutes(it, calibratedCatalog, estBasis);
+                    const logged = Math.max(0, Number(it.loggedMin) || 0);
+                    const remEst = logged > 0 && est > logged ? est - logged : est;
+                    return `
+                    <div class="check-item ${it.done ? 'done' : ''}" draggable="true" data-drag-chk="${esc(it.id)}">
+                      <div class="check-item-main" data-chk-toggle="${esc(it.id)}">
+                        <span class="check-box">${it.done ? icon('check', 12) : ''}</span>
+                        <div class="row" style="gap:8px;flex:1;">
+                          ${it.timeLabel ? `<span class="check-time">${esc(it.timeLabel)}</span>` : ''}
+                          <span class="check-text">${esc(it.title)}</span>
+                          ${logged > 0 ? `<span class="pill learn mono" title="Bereits teilgeloggte Lernzeit">${!it.done && est > 0 && logged < est ? `${logged}m / ~${est}m` : `${logged}m geloggt`}</span>` : (!it.done && est > 0 ? `<span class="xs soft mono">~${fmtMin(est)}</span>` : '')}
+                          ${it.kind === 'a' ? '<span class="pill anki">Anki</span>' : ''}
+                          ${it.backlogId ? '<span class="pill">Rückstand</span>' : ''}
+                          ${it.pulledFromDate && it.pulledFromDate > it.d ? '<span class="pill kit">Vorgezogen</span>' : ''}
+                        </div>
+                      </div>
+                      <div class="check-actions">
+                        <span class="desktop-only" style="gap:4px;align-items:center;">
+                          ${!it.done ? `<button class="btn btn-xs" data-chk-partial="${esc(it.id)}" title="Teilzeit loggen (Aufgabe bleibt offen)">+ Zeit</button>` : ''}
+                          ${!it.done ? `<button class="btn btn-xs btn-ghost" data-chk-shift="${esc(it.id)}" data-delta="-1" title="1 Tag vorziehen">${icon('arrowLeft', 12)}</button>` : ''}
+                          ${!it.done ? `<button class="btn btn-xs btn-ghost" data-chk-shift="${esc(it.id)}" data-delta="1" title="1 Tag nach hinten">${icon('arrowRight', 12)}</button>` : ''}
+                          ${!it.done ? `<button class="btn btn-xs btn-ghost" data-chk-timer="${esc(it.id)}" data-kind="${esc(it.kind)}" data-dur="${remEst || 45}" title="Timer starten">${icon('play', 12)}</button>` : ''}
+                          <button class="btn btn-xs btn-ghost" data-chk-edit="${esc(it.id)}" title="Bearbeiten / Auf anderen Tag legen">${icon('edit', 12)}</button>
+                          <button class="btn btn-xs btn-ghost" data-chk-del="${esc(it.id)}" title="Löschen">${icon('x', 13)}</button>
+                        </span>
+                        <button type="button" class="btn btn-xs btn-ghost mobile-only" data-chk-menu="${esc(it.id)}" aria-label="Aktionen">•••</button>
+                      </div>
+                    </div>
+                  `;
+                  }).join('') || `<div class="xs soft" style="padding:4px 10px;">Keine Aufgaben eingeplant<span class="desktop-only"> (Punkt aus Wochen-Pensum oder anderem Tag hierher ziehen)</span></div>`}
+                </div>
+              </div>
+            `;
+          }).join('')}
+
+          <!-- VORMERKEN -->
+          <div style="margin-top:8px;">
+            <div class="day-divider">
+              <div class="day-divider-left">
+                <span class="day-divider-title">${icon('bookmark', 13)} VORMERKEN</span>
+              </div>
+            </div>
+            <div class="check-list">
+              ${reminders.map((r) => `
+                <div class="check-item ${r.done ? 'done' : ''}">
+                  <div class="check-item-main" data-rem-toggle="${esc(r.id)}">
+                    <span class="check-box">${r.done ? icon('check', 12) : ''}</span>
+                    <span class="check-text">${esc(r.text)}</span>
+                  </div>
+                  <button class="btn btn-xs btn-ghost" data-rem-del="${esc(r.id)}">${icon('x', 13)}</button>
+                </div>
+              `).join('') || '<div class="xs soft" style="padding:4px 10px;">Keine vorgemerkten Termine.</div>'}
+            </div>
+            <form id="rem-form" class="row" style="margin-top:10px;">
+              <input type="text" id="rem-input" class="input" style="flex:1;" placeholder="Vormerken (z. B. Klausuranmeldung, Abgabe, Info)..." required />
+              <button type="submit" class="btn btn-sm">${icon('plus', 14)} Vormerken</button>
+            </form>
+          </div>
+        </section>
+      `}
+
+      <!-- 3. Eigene Termine (Workshops, Einzeltermine, 14-tägig, Wöchentlich) & Offener Rückstand -->
       <div class="grid-2">
+        <section class="card" id="custom-events-card">
+          <div class="card-header">
+            <h2 class="card-title">${icon('calendar', 15)} Eigene Termine &amp; Workshops (${customEvents.length})</h2>
+            <button class="btn btn-xs btn-primary" id="btn-add-custom">${icon('plus', 12)} Termin</button>
+          </div>
+          <p class="xs muted" style="margin-top:0;">
+            Für einmalige Termine, mehrtägige Workshops (z. B. MKL-Workshop an 3 Einzeldaten), 14-tägige oder wöchentliche Termine. Erscheinen direkt in Liste &amp; Kalender.
+          </p>
+          <div class="entry-list">
+            ${customEvents.map((c) => `
+              <div class="entry-row">
+                <div style="min-width:0;flex:1;">
+                  <div style="font-weight:600;font-size:0.88rem;">${esc(c.title)}</div>
+                  <div class="xs muted mono">
+                    ${esc(formatCustomEventSchedule(c))} · ${esc(c.start)}–${esc(c.end)}
+                    · ${c.eventType === 'lecture' ? 'VL' : c.eventType === 'workshop' ? 'Workshop' : 'Übung/Tut'}${c.liveReviewMinutes > 0 ? ` · Nacharb. ~${c.liveReviewMinutes}m` : ''}${c.location ? ` · ${esc(c.location)}` : ''}
+                  </div>
+                </div>
+                <div class="row" style="gap:4px;flex-wrap:nowrap;">
+                  <button class="btn btn-xs" data-edit-custom="${esc(c.id)}">Ändern</button>
+                  <button class="btn btn-xs btn-ghost" data-del-custom="${esc(c.id)}" title="Löschen">${icon('x', 13)}</button>
+                </div>
+              </div>
+            `).join('') || '<div class="xs soft">Noch keine eigenen Termine. Klicke auf „+ Termin“ z. B. für Workshops oder Tutorien.</div>'}
+          </div>
+        </section>
+
         <section class="card">
           <div class="card-header">
             <h2 class="card-title">${icon('list', 15)} Offener Rückstand (${openBacklogCount})</h2>
           </div>
           <p class="xs muted" style="margin-top:0;">
-            Altlasten (offene Videos, Ankis, HAs), die Gemini automatisch für dich einplant. Beim Abhaken in der Checkliste werden sie hier mit erledigt – beim Löschen fallen sie zurück auf Offen.
+            Altlasten (offene Videos, Ankis, HAs), die du oben im Wochen-Pensum auf passende Tage verteilen kannst. Beim Abhaken werden sie automatisch erledigt.
           </p>
-          ${autopilot.length ? `
-            <div class="entry-list" style="margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--border);">
-              <div class="xs soft mono">AUTOPILOT-VORSCHLÄGE (${autopilot.length})</div>
-              ${autopilot.map((s, idx) => `
-                <div class="entry-row" style="padding:6px 9px;border-style:dashed;">
-                  <div>
-                    <div class="xs" style="font-weight:580;">${esc(s.title)}</div>
-                    <div class="xs soft">~${fmtMin(s.estMin)} · ${esc(s.reason)}</div>
-                  </div>
-                  <div class="row" style="gap:4px;flex-wrap:nowrap;">
-                    <button class="btn btn-xs btn-primary" data-wk-ap-acc="${idx}">+</button>
-                    <button class="btn btn-xs btn-ghost" data-wk-ap-dis="${esc(s.uid)}">${icon('x', 12)}</button>
-                  </div>
-                </div>
-              `).join('')}
-            </div>
-          ` : ''}
           <div class="entry-list" style="margin-bottom:10px;">
             ${backlog.map((b) => {
               const badge = b.status === 'done'
@@ -292,37 +476,44 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
             <button type="submit" class="btn btn-primary btn-sm">${icon('plus', 14)}</button>
           </form>
         </section>
-
-        <!-- Eigene feste Termine (TM-Tut, MKL-Workshops etc.) -->
-        <section class="card">
-          <div class="card-header">
-            <h2 class="card-title">${icon('calendar', 15)} Eigene feste Termine (${customEvents.length})</h2>
-            <button class="btn btn-xs btn-primary" id="btn-add-custom">${icon('plus', 12)} Termin</button>
-          </div>
-          <p class="xs muted" style="margin-top:0;">
-            Für Uni-Termine, die nicht im KIT-WebCal stehen (z. B. wöchentliches TM-Tut Do 09:45–11:15 oder einmalige MKL-Workshops). Werden automatisch als Uni-/Vorlesungszeit mitgezählt.
-          </p>
-          <div class="entry-list">
-            ${customEvents.map((c) => `
-              <div class="entry-row">
-                <div>
-                  <div style="font-weight:600;font-size:0.88rem;">${esc(c.title)}</div>
-                  <div class="xs muted mono">
-                    ${c.recurrence === 'weekly' ? `Jeden ${WEEKDAYS_DE[c.weekday]}` : fmtDateShort(c.date)} · ${c.start}–${c.end}
-                    · ${c.eventType === 'lecture' ? 'VL' : c.eventType === 'workshop' ? 'Workshop' : 'Übung/Tut'}${c.liveReviewMinutes > 0 ? ` · Nacharb. ~${c.liveReviewMinutes}m` : ''}
-                  </div>
-                </div>
-                <button class="btn btn-xs btn-ghost" data-del-custom="${esc(c.id)}">${icon('x', 13)}</button>
-              </div>
-            `).join('') || '<div class="xs soft">Noch keine eigenen Termine. Klick auf „+ Termin“ z. B. für dein TM-Tut (Do 09:45–11:15).</div>'}
-          </div>
-        </section>
       </div>
 
-      <!-- 3. KIT Modul-Regeln -->
+      <!-- 4. Aufgaben-Katalog (vollständig selbst editierbar + alle 3 Zeiten nebeneinander + 1-Klick einplanen) -->
+      <section class="card" id="task-catalog-card">
+        <div class="card-header" style="flex-wrap:wrap;gap:8px;">
+          <div>
+            <h2 class="card-title">${icon('layers', 15)} Aufgaben-Katalog (${calibratedCatalog.length})</h2>
+            <div class="xs muted" style="margin-top:2px;">Deine eigenen Richtzeiten neben echtem Ø &amp; P75 — jederzeit frei bearbeitbar und oben per 1 Klick umschaltbar.</div>
+          </div>
+          <button class="btn btn-xs btn-primary" id="btn-add-catalog">${icon('plus', 12)} Baustein</button>
+        </div>
+        <div class="grid-2">
+          ${calibratedCatalog.map((c) => `
+            <div class="entry-row">
+              <div style="min-width:0;flex:1;">
+                <div class="row" style="gap:6px;flex-wrap:wrap;">
+                  <span class="pill">${esc(c.subject || 'Allgemein')}</span>
+                  <span style="font-weight:600;font-size:0.86rem;">${esc(c.title)}</span>
+                  ${c.source === 'ai' ? '<span class="pill purple">KI</span>' : ''}
+                </div>
+                <div class="row" style="gap:6px;margin-top:4px;flex-wrap:wrap;">
+                  ${renderTimeBadgesHtml({ customMin: c.customMin, avgRealMin: c.avgRealMin, p75RealMin: c.p75RealMin, sampleCount: c.sampleCount, basis: estBasis })}
+                  ${c.notes ? `<span class="xs soft">${esc(c.notes)}</span>` : ''}
+                </div>
+              </div>
+              <div class="row" style="gap:4px;flex-wrap:nowrap;">
+                <button class="btn btn-xs" data-plan-cat="${esc(c.id)}" title="Auf einen Tag dieser Woche legen">+ Plan</button>
+                <button class="btn btn-xs btn-ghost" data-edit-cat="${esc(c.id)}" title="Baustein bearbeiten">${icon('edit', 12)}</button>
+              </div>
+            </div>
+          `).join('') || '<div class="small muted">Noch keine Bausteine. Klicke auf „+ Baustein“.</div>'}
+        </div>
+      </section>
+
+      <!-- 5. Modul-Regeln (steuern Wochen-Pensum & Vorlesungs-Automatik) -->
       <section class="card">
         <div class="card-header">
-          <h2 class="card-title">${icon('sliders', 15)} KIT-Modul-Regeln (${modules.length})</h2>
+          <h2 class="card-title">${icon('sliders', 15)} Modul-Regeln (${modules.length})</h2>
           <div class="row" style="gap:6px;">
             <label class="btn btn-xs" style="cursor:pointer;">
               ${icon('upload', 12)} .ics
@@ -342,7 +533,7 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
                   ${m.attendance === 'live'
                     ? `Live${m.liveReviewMinutes > 0 ? ` · Nacharb. ~${m.liveReviewMinutes}m` : ' · keine Nacharb.'}`
                     : m.attendance === 'video'
-                      ? `Video (~${m.videoStudyMinutes || 165}m)`
+                      ? `Video (~${m.videoStudyMinutes || 110}m)`
                       : 'Übersprungen'}
                   ${m.createsAnki ? ' · Ankis' : ''}
                   ${m.triggersHomework ? ` · HA (${m.homeworkMode === 'understanding' ? 'Verständnis' : 'Abgabe'})` : ''}
@@ -357,49 +548,46 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
           }).join('') || '<div class="small muted">Lade eine .ics-Datei oder lege deine Fächer manuell an.</div>'}
         </div>
       </section>
-
-      <!-- 4. Aufgaben-Katalog (Bausteine für KI & Auto-Kalibrierung ab 2 Sessions) -->
-      <section class="card">
-        <div class="card-header">
-          <div>
-            <h2 class="card-title">${icon('list', 15)} Aufgaben-Katalog (${calibratedCatalog.length})</h2>
-            <div class="xs muted" style="margin-top:2px;">Wird an KI-Prompt & API geschickt · ab 2 echten Sessions automatisch am oberen Ende (P75-Puffer) kalibriert (KI darf nur hinzufügen, nie löschen)</div>
-          </div>
-          <button class="btn btn-xs btn-primary" id="btn-add-catalog">${icon('plus', 12)} Baustein</button>
-        </div>
-        <div class="grid-2">
-          ${calibratedCatalog.map((c) => `
-            <div class="entry-row">
-              <div style="min-width:0;">
-                <div class="row" style="gap:6px;">
-                  <span class="pill">${esc(c.subject || 'Allgemein')}</span>
-                  <span style="font-weight:600;font-size:0.86rem;">${esc(c.title)}</span>
-                  ${c.source === 'ai' ? '<span class="pill purple">KI</span>' : ''}
-                </div>
-                <div class="xs muted mono" style="margin-top:3px;">
-                  Start: ${c.defaultMin}m
-                  ${c.calibrated
-                    ? ` · <strong style="color:var(--kit);" title="75. Perzentil (oberes Ende gegen Zeitdruck) · reiner Ø war ${c.avgRealMin}m">Auto-Puffer (${c.sampleCount}x): ${c.effectiveMin}m</strong>`
-                    : c.sampleCount === 1
-                      ? ` · 1 Session: ${c.avgRealMin}m (ab 2x auto)`
-                      : ` · Aktiv: ${c.effectiveMin}m`}
-                  ${c.notes ? ` · ${esc(c.notes)}` : ''}
-                </div>
-              </div>
-              <button class="btn btn-xs" data-edit-cat="${esc(c.id)}">Ändern</button>
-            </div>
-          `).join('') || '<div class="small muted">Noch keine Bausteine. Klicke auf „+ Baustein“.</div>'}
-        </div>
-      </section>
     </div>
   `;
 
-  // Navigation & Tools Menu
+  // ---------- Navigation, View Switcher, Time Basis & Tools Menu ----------
   const viewCtx = { toast, navigate, openModal, closeModal, promptLogFromChecklist };
   root.querySelector('#wk-prev')?.addEventListener('click', () => { weekOffset--; renderWeekView(root, viewCtx); });
   root.querySelector('#wk-now')?.addEventListener('click', () => { weekOffset = 0; renderWeekView(root, viewCtx); });
   root.querySelector('#wk-next')?.addEventListener('click', () => { weekOffset++; renderWeekView(root, viewCtx); });
-  root.querySelector('#wk-ai-plan')?.addEventListener('click', () => navigate('planner'));
+
+  root.querySelectorAll('[data-wk-view]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.getAttribute('data-wk-view');
+      if (next === viewMode) return;
+      store.state.ui.weekViewMode = next;
+      store.save({ skipSync: true, silent: true });
+      renderWeekView(root, viewCtx);
+    });
+  });
+
+  root.querySelectorAll('[data-est-basis]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.getAttribute('data-est-basis');
+      if (next === estBasis) return;
+      store.setEstBasis(next);
+      toast(`Zeitbasis: ${basisLabels[next]}.`, 'ok');
+    });
+  });
+
+  root.querySelector('#wk-jump-catalog')?.addEventListener('click', () => {
+    root.querySelector('#task-catalog-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+
+  root.querySelector('#btn-toggle-pensum')?.addEventListener('click', () => {
+    const card = root.querySelector('#week-pensum-card');
+    if (!card) return;
+    const isNowOpen = card.classList.contains('collapsed');
+    card.classList.toggle('collapsed', !isNowOpen);
+    store.state.ui.weekPensumOpen = isNowOpen;
+    store.save({ skipSync: true, silent: true });
+  });
 
   if (activeToolsMenuClose) {
     document.removeEventListener('click', activeToolsMenuClose);
@@ -422,11 +610,526 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
   };
   document.addEventListener('click', activeToolsMenuClose);
 
-  // Semesterplan-Scanner Modal (BOTH Gemini-Pro-Bridge AND Direct API!)
+  // ---------- Wochen-Pensum 1-Click Assign, Dismiss & Restore ----------
+  const wlByKey = new Map(workload.items.map((x) => [x.originKey, x]));
+
+  root.querySelectorAll('[data-wl-assign]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.getAttribute('data-wl-assign');
+      const dStr = btn.getAttribute('data-wl-day');
+      const wl = wlByKey.get(key);
+      if (!wl || !dStr) return;
+      scheduleWorkloadItemToDay(wl, dStr);
+      const wd = WEEKDAYS_DE[parseDateStr(dStr).getDay()];
+      toast(`Auf ${wd}, ${fmtDateShort(dStr)} eingeplant (~${fmtMin(wl.estMin)}).`, 'ok');
+    });
+  });
+
+  root.querySelectorAll('[data-wl-dismiss]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      dismissWeeklyWorkloadItem(btn.getAttribute('data-wl-dismiss'));
+      toast('Für diese Woche ausgeblendet.');
+    });
+  });
+
+  root.querySelectorAll('[data-wl-restore]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      restoreWeeklyWorkloadItem(btn.getAttribute('data-wl-restore'));
+      toast('Wieder im Wochen-Pensum eingeblendet.', 'ok');
+    });
+  });
+
+  // ---------- Custom Event Modal (Create + Edit, incl. Multi-Date Workshops & Biweekly) ----------
+  const openCustomEventModal = (existing = null, defaults = {}) => {
+    const ev = existing || {
+      id: '',
+      title: '',
+      recurrence: defaults.recurrence || 'once',
+      weekday: defaults.weekday ?? 4,
+      date: defaults.date || today,
+      dates: defaults.date ? [defaults.date] : [today],
+      anchorDate: defaults.date || today,
+      start: defaults.start || '14:00',
+      end: defaults.end || '15:30',
+      eventType: defaults.eventType || 'workshop',
+      liveReviewMinutes: 0,
+      location: ''
+    };
+    let multiDates = Array.isArray(ev.dates) && ev.dates.length
+      ? [...ev.dates]
+      : (ev.date ? [ev.date] : [today]);
+
+    openModal(`
+      <div class="card-header">
+        <h3 class="card-title">${existing ? 'Termin bearbeiten' : 'Eigener Termin / Workshop'}</h3>
+        <button class="icon-btn" id="m-close">${icon('x', 15)}</button>
+      </div>
+      <form id="m-cev-form" class="stack">
+        <div class="field"><label>Bezeichnung</label><input class="input" id="mc-name" value="${esc(ev.title)}" placeholder="z. B. MKL-Workshop (Block 4) oder TM-Tutorium" required /></div>
+        <div class="field-grid">
+          <div class="field">
+            <label>Rhythmus</label>
+            <select class="input" id="mc-rec">
+              <option value="once" ${ev.recurrence === 'once' ? 'selected' : ''}>Einmaliges Datum</option>
+              <option value="dates" ${ev.recurrence === 'dates' ? 'selected' : ''}>Mehrere Einzeltermine (z. B. Workshop)</option>
+              <option value="biweekly" ${ev.recurrence === 'biweekly' ? 'selected' : ''}>Alle 2 Wochen (14-tägig)</option>
+              <option value="weekly" ${ev.recurrence === 'weekly' ? 'selected' : ''}>Wöchentlich</option>
+            </select>
+          </div>
+          <div class="field ${ev.recurrence === 'weekly' ? '' : 'hidden'}" id="mc-wd-wrap">
+            <label>Wochentag</label>
+            <select class="input" id="mc-wd">
+              ${[1, 2, 3, 4, 5, 6, 0].map((wd) => `<option value="${wd}" ${Number(ev.weekday) === wd ? 'selected' : ''}>${['Sonntag', 'Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag'][wd]}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field ${ev.recurrence === 'once' || ev.recurrence === 'biweekly' ? '' : 'hidden'}" id="mc-dt-wrap">
+            <label id="mc-dt-lbl">${ev.recurrence === 'biweekly' ? 'Start-Datum (alle 14 Tage)' : 'Datum'}</label>
+            <input type="date" class="input mono" id="mc-dt" value="${esc(ev.recurrence === 'biweekly' ? (ev.anchorDate || ev.date || today) : (ev.date || today))}" />
+          </div>
+        </div>
+
+        <div class="field ${ev.recurrence === 'dates' ? '' : 'hidden'}" id="mc-dates-wrap">
+          <label>Einzelne Termine hinzufügen (z. B. 02.12., 13.01., 03.02.)</label>
+          <div class="row" style="gap:6px;">
+            <input type="date" class="input mono" id="mc-multi-inp" value="${esc(defaults.date || today)}" style="flex:1;" />
+            <button type="button" class="btn btn-sm" id="mc-multi-add">${icon('plus', 13)} Hinzufügen</button>
+          </div>
+          <div class="date-chip-list" id="mc-multi-list"></div>
+        </div>
+
+        <div class="field-grid">
+          <div class="field"><label>Start</label><input type="time" class="input mono" id="mc-st" value="${esc(ev.start || '14:00')}" required /></div>
+          <div class="field"><label>Ende</label><input type="time" class="input mono" id="mc-en" value="${esc(ev.end || '15:30')}" required /></div>
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label>Typ</label>
+            <select class="input" id="mc-type">
+              <option value="workshop" ${ev.eventType === 'workshop' ? 'selected' : ''}>Workshop / Sondertermin</option>
+              <option value="exercise" ${ev.eventType === 'exercise' ? 'selected' : ''}>Übung / Tutorium</option>
+              <option value="lecture" ${ev.eventType === 'lecture' ? 'selected' : ''}>Vorlesung</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Vor-/Nacharbeit (min, opt.)</label>
+            <input type="number" class="input mono" id="mc-rev-min" min="0" max="360" value="${Number(ev.liveReviewMinutes) || 0}" />
+          </div>
+        </div>
+        <div class="field"><label>Ort / Raum (optional)</label><input class="input" id="mc-loc" value="${esc(ev.location || '')}" placeholder="z. B. Geb. 10.23 / Raum 101" /></div>
+        <div class="row-between">
+          ${existing ? `<button type="button" class="btn btn-sm btn-danger" id="mc-del">Löschen</button>` : '<span></span>'}
+          <button type="submit" class="btn btn-primary btn-sm">Speichern</button>
+        </div>
+      </form>
+    `, (modalEl) => {
+      modalEl.querySelector('#m-close')?.addEventListener('click', closeModal);
+      const recSel = modalEl.querySelector('#mc-rec');
+      const typeSel = modalEl.querySelector('#mc-type');
+      const revInp = modalEl.querySelector('#mc-rev-min');
+      const multiListEl = modalEl.querySelector('#mc-multi-list');
+      const multiInp = modalEl.querySelector('#mc-multi-inp');
+
+      const renderMultiChips = () => {
+        multiDates = Array.from(new Set(multiDates)).sort();
+        multiListEl.innerHTML = multiDates.map((d) => `
+          <span class="date-chip">
+            ${WEEKDAYS_DE[parseDateStr(d).getDay()]} ${fmtDateShort(d)} (${d.slice(0, 4)})
+            <button type="button" data-rm-dt="${d}" title="Entfernen">×</button>
+          </span>
+        `).join('') || '<span class="xs soft">Noch kein Datum gewählt.</span>';
+        multiListEl.querySelectorAll('[data-rm-dt]').forEach((b) => {
+          b.addEventListener('click', () => {
+            multiDates = multiDates.filter((x) => x !== b.getAttribute('data-rm-dt'));
+            renderMultiChips();
+          });
+        });
+      };
+      renderMultiChips();
+
+      modalEl.querySelector('#mc-multi-add')?.addEventListener('click', () => {
+        const val = multiInp?.value;
+        if (val && !multiDates.includes(val)) {
+          multiDates.push(val);
+          renderMultiChips();
+        }
+      });
+
+      const syncRecVisibility = () => {
+        const v = recSel.value;
+        modalEl.querySelector('#mc-wd-wrap').classList.toggle('hidden', v !== 'weekly');
+        modalEl.querySelector('#mc-dt-wrap').classList.toggle('hidden', v !== 'once' && v !== 'biweekly');
+        modalEl.querySelector('#mc-dates-wrap').classList.toggle('hidden', v !== 'dates');
+        const lbl = modalEl.querySelector('#mc-dt-lbl');
+        if (lbl) lbl.textContent = v === 'biweekly' ? 'Start-Datum (alle 14 Tage)' : 'Datum';
+      };
+      recSel?.addEventListener('change', syncRecVisibility);
+
+      typeSel?.addEventListener('change', () => {
+        const curVal = Number(revInp.value) || 0;
+        if (typeSel.value === 'lecture' && curVal === 0) revInp.value = '75';
+        else if (typeSel.value !== 'lecture' && curVal === 75) revInp.value = '0';
+      });
+
+      modalEl.querySelector('#mc-del')?.addEventListener('click', () => {
+        if (existing) {
+          deleteCustomEvent(existing.id);
+          closeModal();
+          toast('Termin entfernt.');
+        }
+      });
+
+      modalEl.querySelector('#m-cev-form')?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const rec = recSel.value;
+        if (rec === 'dates' && !multiDates.length) {
+          const fallback = multiInp?.value;
+          if (fallback) multiDates.push(fallback);
+          else { toast('Bitte mindestens ein Datum hinzufügen.', 'err'); return; }
+        }
+        upsertCustomEvent({
+          id: existing ? existing.id : '',
+          title: modalEl.querySelector('#mc-name').value,
+          recurrence: rec,
+          weekday: modalEl.querySelector('#mc-wd').value,
+          date: modalEl.querySelector('#mc-dt').value,
+          dates: rec === 'dates' ? multiDates : [],
+          anchorDate: rec === 'biweekly' ? modalEl.querySelector('#mc-dt').value : '',
+          start: modalEl.querySelector('#mc-st').value,
+          end: modalEl.querySelector('#mc-en').value,
+          eventType: typeSel.value,
+          liveReviewMinutes: Math.max(0, Number(revInp.value) || 0),
+          location: modalEl.querySelector('#mc-loc').value
+        });
+        closeModal();
+        toast(existing ? 'Termin aktualisiert.' : 'Termin hinzugefügt.', 'ok');
+      });
+    });
+  };
+
+  root.querySelector('#wk-quick-event')?.addEventListener('click', () => openCustomEventModal(null));
+  root.querySelector('#btn-add-custom')?.addEventListener('click', () => openCustomEventModal(null));
+  root.querySelectorAll('[data-edit-custom]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const ev = customEvents.find((x) => x.id === btn.getAttribute('data-edit-custom'));
+      if (ev) openCustomEventModal(ev);
+    });
+  });
+  root.querySelectorAll('[data-del-custom]').forEach((btn) => {
+    btn.addEventListener('click', () => { deleteCustomEvent(btn.getAttribute('data-del-custom')); toast('Termin entfernt.'); });
+  });
+
+  // ---------- Add / Edit Checklist Item Modal (with Catalog Blueprint Picker + All 3 Time Chips) ----------
+  const openCheckItemModal = (existing = null, defaultDate = today, defaultTimeLabel = '', prefillCatalog = null) => {
+    const it = existing || {
+      d: defaultDate,
+      timeLabel: defaultTimeLabel || '',
+      title: prefillCatalog ? prefillCatalog.title : '',
+      kind: prefillCatalog ? (prefillCatalog.kind || 'l') : 'l',
+      estMin: prefillCatalog ? prefillCatalog.effectiveMin : 45,
+      catalogId: prefillCatalog ? prefillCatalog.id : ''
+    };
+    const dayChips = days.map((d) => `
+      <button type="button" class="chip ${d.d === it.d ? 'active' : ''}" data-pick-day="${d.d}">${d.wd} ${fmtDateShort(d.d)}</button>
+    `).join('');
+    const linkedCat = it.catalogId ? calibratedCatalog.find((c) => c.id === it.catalogId) : null;
+
+    openModal(`
+      <div class="card-header">
+        <h3 class="card-title">${existing ? 'Aufgabe bearbeiten / verschieben' : 'Neue Aufgabe einplanen'}</h3>
+        <button class="icon-btn" id="m-close">${icon('x', 15)}</button>
+      </div>
+      <form id="m-chk-form" class="stack">
+        ${!existing && calibratedCatalog.length ? `
+          <div class="field">
+            <label>Aus Aufgaben-Katalog vorbefüllen (optional)</label>
+            <select class="input" id="mc-cat-pick">
+              <option value="">— Frei eingeben —</option>
+              ${calibratedCatalog.map((c) => `<option value="${esc(c.id)}" ${c.id === it.catalogId ? 'selected' : ''}>${esc(c.subject)} · ${esc(c.title)} (Eigene ${c.customMin}m${c.avgRealMin ? ` · Ø ${c.avgRealMin}m` : ''}${c.p75RealMin ? ` · P75 ${c.p75RealMin}m` : ''})</option>`).join('')}
+            </select>
+          </div>
+        ` : ''}
+        <div class="field"><label>Aufgabe</label><input class="input" id="mc-title" value="${esc(it.title)}" placeholder="z. B. HM: VL-Video durcharbeiten" required /></div>
+        <div class="field">
+          <label>Schnell auf Wochentag legen</label>
+          <div class="chip-row">${dayChips}</div>
+        </div>
+        <div class="field-grid">
+          <div class="field"><label>Tag (Datum)</label><input type="date" class="input mono" id="mc-date" value="${esc(it.d)}" required /></div>
+          <div class="field"><label>Zeitfenster (optional, für Kalender)</label><input class="input mono" id="mc-time" value="${esc(it.timeLabel || '')}" placeholder="z. B. 11:30–13:00" /></div>
+        </div>
+        <div class="field-grid">
+          <div class="field">
+            <label>Kategorie</label>
+            <select class="input" id="mc-kind">
+              <option value="l" ${it.kind === 'l' ? 'selected' : ''}>Lernen / Video / HA</option>
+              <option value="a" ${it.kind === 'a' ? 'selected' : ''}>Anki</option>
+              <option value="p" ${it.kind === 'p' ? 'selected' : ''}>Vorlesung / Orga</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Dauer (min)</label>
+            <input type="number" class="input mono" id="mc-est" min="0" max="480" value="${existing ? estimateChecklistItemMinutes(existing, calibratedCatalog, estBasis) : (it.estMin || 45)}" />
+          </div>
+        </div>
+        <div id="mc-time-picks" class="chip-row">${linkedCat ? `
+          <button type="button" class="chip" data-set-est="${linkedCat.customMin}">Eigene: ${linkedCat.customMin}m</button>
+          ${linkedCat.avgRealMin ? `<button type="button" class="chip" data-set-est="${linkedCat.avgRealMin}">Ø Echt: ${linkedCat.avgRealMin}m</button>` : ''}
+          ${linkedCat.p75RealMin ? `<button type="button" class="chip" data-set-est="${linkedCat.p75RealMin}">P75: ${linkedCat.p75RealMin}m</button>` : ''}
+        ` : ''}</div>
+        <div class="row-between">
+          ${existing ? `<button type="button" class="btn btn-sm" id="mc-to-backlog">In Rückstand schieben</button>` : '<span></span>'}
+          <button type="submit" class="btn btn-primary btn-sm">Speichern</button>
+        </div>
+      </form>
+    `, (modalEl) => {
+      modalEl.querySelector('#m-close')?.addEventListener('click', closeModal);
+      let pickedCatalogId = it.catalogId || '';
+      const estInp = modalEl.querySelector('#mc-est');
+      const initialEstVal = Number(estInp.value) || 0;
+      let userTouchedEst = false;
+
+      const bindTimePicks = () => {
+        modalEl.querySelectorAll('[data-set-est]').forEach((b) => {
+          b.addEventListener('click', () => {
+            estInp.value = b.getAttribute('data-set-est');
+            userTouchedEst = true;
+          });
+        });
+      };
+      bindTimePicks();
+      estInp?.addEventListener('input', () => { userTouchedEst = Number(estInp.value) !== initialEstVal; });
+
+      modalEl.querySelector('#mc-cat-pick')?.addEventListener('change', (e) => {
+        const cid = e.target.value;
+        const cat = calibratedCatalog.find((c) => c.id === cid);
+        const picksEl = modalEl.querySelector('#mc-time-picks');
+        if (!cat) {
+          pickedCatalogId = '';
+          if (picksEl) picksEl.innerHTML = '';
+          return;
+        }
+        pickedCatalogId = cat.id;
+        modalEl.querySelector('#mc-title').value = cat.title;
+        modalEl.querySelector('#mc-kind').value = cat.kind || 'l';
+        estInp.value = cat.effectiveMin;
+        userTouchedEst = false;
+        if (picksEl) {
+          picksEl.innerHTML = `
+            <button type="button" class="chip" data-set-est="${cat.customMin}">Eigene: ${cat.customMin}m</button>
+            ${cat.avgRealMin ? `<button type="button" class="chip" data-set-est="${cat.avgRealMin}">Ø Echt: ${cat.avgRealMin}m</button>` : ''}
+            ${cat.p75RealMin ? `<button type="button" class="chip" data-set-est="${cat.p75RealMin}">P75: ${cat.p75RealMin}m</button>` : ''}
+          `;
+          bindTimePicks();
+        }
+      });
+
+      modalEl.querySelectorAll('[data-pick-day]').forEach((chip) => {
+        chip.addEventListener('click', () => {
+          const d = chip.getAttribute('data-pick-day');
+          modalEl.querySelector('#mc-date').value = d;
+          modalEl.querySelectorAll('[data-pick-day]').forEach((c) => c.classList.toggle('active', c === chip));
+        });
+      });
+
+      modalEl.querySelector('#mc-to-backlog')?.addEventListener('click', () => {
+        if (existing) {
+          moveChecklistItemToBacklog(existing.id);
+          closeModal();
+          toast('In den offenen Rückstand verschoben.', 'ok', { undo: true });
+        }
+      });
+
+      modalEl.querySelector('#m-chk-form')?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const nextDate = modalEl.querySelector('#mc-date').value;
+        const nextEst = Number(estInp.value) || 0;
+        const patch = {
+          d: nextDate,
+          timeLabel: modalEl.querySelector('#mc-time').value.trim(),
+          title: modalEl.querySelector('#mc-title').value.trim(),
+          kind: modalEl.querySelector('#mc-kind').value,
+          estMin: nextEst,
+          catalogId: pickedCatalogId,
+          customEstOverride: userTouchedEst || Boolean(existing?.customEstOverride)
+        };
+        if (existing) {
+          if (nextDate !== existing.d) moveChecklistItemToDate(existing.id, nextDate, { save: false });
+          updateChecklistItem(existing.id, patch);
+        } else {
+          addChecklistItem(patch);
+        }
+        closeModal();
+      });
+    });
+  };
+
+  // ---------- Calendar Empty-Slot Quick Picker ----------
+  const openEmptySlotModal = (dStr, startMin) => {
+    const startStr = `${pad2(Math.floor(startMin / 60))}:${pad2(startMin % 60)}`;
+    const wd = WEEKDAYS_DE[parseDateStr(dStr).getDay()];
+    openModal(`
+      <div class="card-header">
+        <h3 class="card-title">Einplanen · ${wd}, ${fmtDateShort(dStr)} ab ${startStr}</h3>
+        <button class="icon-btn" id="m-close">${icon('x', 15)}</button>
+      </div>
+      <div class="stack">
+        ${workload.openItems.length ? `
+          <div>
+            <div class="xs muted" style="margin-bottom:6px;">Aus deinem Wochen-Pensum direkt in diese Lücke setzen:</div>
+            <div class="entry-list" style="max-height:220px;overflow-y:auto;">
+              ${workload.openItems.map((it) => {
+                const rng = formatTimeRangeFromMinutes(startMin, it.estMin || 60);
+                return `
+                  <div class="entry-row" style="padding:7px 9px;">
+                    <div style="min-width:0;flex:1;">
+                      <div class="small" style="font-weight:600;">${esc(it.title)}</div>
+                      <div class="xs muted mono">${rng} (~${fmtMin(it.estMin)})</div>
+                    </div>
+                    <button type="button" class="btn btn-xs btn-primary" data-slot-wl="${esc(it.originKey)}">Einsetzen</button>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        ` : ''}
+        <div class="row" style="gap:8px;flex-wrap:wrap;justify-content:flex-end;">
+          <button type="button" class="btn btn-sm" id="slot-new-event">${icon('calendar', 13)} Termin / Workshop ab ${startStr}</button>
+          <button type="button" class="btn btn-primary btn-sm" id="slot-new-task">${icon('plus', 13)} Neue Aufgabe ab ${startStr}</button>
+        </div>
+      </div>
+    `, (modalEl) => {
+      modalEl.querySelector('#m-close')?.addEventListener('click', closeModal);
+      modalEl.querySelectorAll('[data-slot-wl]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const wl = wlByKey.get(btn.getAttribute('data-slot-wl'));
+          if (!wl) return;
+          const rng = formatTimeRangeFromMinutes(startMin, wl.estMin || 60);
+          scheduleWorkloadItemToDay(wl, dStr, rng);
+          closeModal();
+          toast(`Eingeplant: ${wd} ${rng}`, 'ok');
+        });
+      });
+      modalEl.querySelector('#slot-new-task')?.addEventListener('click', () => {
+        closeModal();
+        openCheckItemModal(null, dStr, formatTimeRangeFromMinutes(startMin, 60));
+      });
+      modalEl.querySelector('#slot-new-event')?.addEventListener('click', () => {
+        closeModal();
+        const endM = Math.min(23 * 60 + 45, startMin + 90);
+        const endStr = `${pad2(Math.floor(endM / 60))}:${pad2(endM % 60)}`;
+        openCustomEventModal(null, { recurrence: 'once', date: dStr, start: startStr, end: endStr, eventType: 'workshop' });
+      });
+    });
+  };
+
+  // ---------- Bind Calendar Drag/Drop & Empty-Slot Clicks ----------
+  if (viewMode === 'calendar') {
+    bindWeekCalendarInteractions(root, {
+      onDropChecklistToTime: (chkId, targetDate, snappedStartMin) => {
+        const it = store.state.checklist.find((x) => x.id === chkId);
+        if (!it) return;
+        const est = estimateChecklistItemMinutes(it, calibratedCatalog, estBasis);
+        const logged = Math.max(0, Number(it.loggedMin) || 0);
+        const dur = !it.done && logged > 0 && est > logged ? est - logged : est;
+        const rng = formatTimeRangeFromMinutes(snappedStartMin, dur || 45);
+        if (it.d !== targetDate) moveChecklistItemToDate(it.id, targetDate, { save: false });
+        updateChecklistItem(it.id, { d: targetDate, timeLabel: rng });
+        toast(`Geplant: ${WEEKDAYS_DE[parseDateStr(targetDate).getDay()]} ${rng}`, 'ok');
+      },
+      onDropWorkloadToTime: (originKey, targetDate, snappedStartMin) => {
+        const wl = wlByKey.get(originKey);
+        if (!wl) return;
+        const rng = formatTimeRangeFromMinutes(snappedStartMin, wl.estMin || 60);
+        scheduleWorkloadItemToDay(wl, targetDate, rng);
+        toast(`Eingeplant: ${WEEKDAYS_DE[parseDateStr(targetDate).getDay()]} ${rng}`, 'ok');
+      },
+      onClickEmptySlot: openEmptySlotModal
+    });
+  }
+
+  // ---------- Drag & Drop (Both Checklist Items AND Wochen-Pensum Items) ----------
+  let draggedPayload = null;
+  root.querySelectorAll('[data-drag-chk]').forEach((el) => {
+    el.addEventListener('dragstart', (e) => {
+      draggedPayload = el.getAttribute('data-drag-chk');
+      el.classList.add('dragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', draggedPayload);
+      }
+    });
+    el.addEventListener('dragend', () => {
+      el.classList.remove('dragging');
+      draggedPayload = null;
+      root.querySelectorAll('.day-drop-zone.drag-over, .week-cal-day-col.cal-drag-over').forEach((z) => {
+        z.classList.remove('drag-over');
+        z.classList.remove('cal-drag-over');
+      });
+    });
+  });
+
+  root.querySelectorAll('[data-drag-wl]').forEach((el) => {
+    el.addEventListener('dragstart', (e) => {
+      draggedPayload = `wl:${el.getAttribute('data-drag-wl')}`;
+      el.classList.add('dragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'copyMove';
+        e.dataTransfer.setData('text/plain', draggedPayload);
+      }
+    });
+    el.addEventListener('dragend', () => {
+      el.classList.remove('dragging');
+      draggedPayload = null;
+      root.querySelectorAll('.day-drop-zone.drag-over, .week-cal-day-col.cal-drag-over').forEach((z) => {
+        z.classList.remove('drag-over');
+        z.classList.remove('cal-drag-over');
+      });
+    });
+  });
+
+  root.querySelectorAll('[data-drop-day]').forEach((zone) => {
+    zone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      zone.classList.add('drag-over');
+    });
+    zone.addEventListener('dragleave', (e) => {
+      if (!zone.contains(e.relatedTarget)) zone.classList.remove('drag-over');
+    });
+    zone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      zone.classList.remove('drag-over');
+      const payload = draggedPayload || e.dataTransfer?.getData('text/plain');
+      const targetDay = zone.getAttribute('data-drop-day');
+      const clearTime = zone.getAttribute('data-drop-untimed') === '1';
+      if (!payload || !targetDay) return;
+      const wd = WEEKDAYS_DE[parseDateStr(targetDay).getDay()];
+      if (payload.startsWith('wl:')) {
+        const wl = wlByKey.get(payload.slice(3));
+        if (wl) {
+          scheduleWorkloadItemToDay(wl, targetDay, '');
+          toast(`Auf ${wd}, ${fmtDateShort(targetDay)} eingeplant.`, 'ok');
+        }
+        return;
+      }
+      const it = store.state.checklist.find((x) => x.id === payload);
+      if (!it) return;
+      if (clearTime) {
+        if (it.d !== targetDay) moveChecklistItemToDate(it.id, targetDay, { save: false });
+        updateChecklistItem(it.id, { d: targetDay, timeLabel: '' });
+        toast(`Auf ${wd}, ${fmtDateShort(targetDay)} (ohne Uhrzeit) verschoben.`, 'ok');
+      } else {
+        const res = moveChecklistItemToDate(it.id, targetDay);
+        if (res.ok) toast(`Verschoben auf ${wd}, ${fmtDateShort(targetDay)}.`, 'ok');
+      }
+    });
+  });
+
+  // ---------- Semesterplan-Scanner Modal (Optional under Tools) ----------
   root.querySelector('#wk-scan-sem')?.addEventListener('click', () => {
     closeToolsMenu();
     let lastScan = null;
-    let scanMode = 'bridge'; // Default to reliable Gemini-Pro-Bridge, 1-click toggle to API
+    let scanMode = 'bridge';
 
     const renderScanPreview = (modalEl, scan) => {
       const previewEl = modalEl.querySelector('#sem-preview');
@@ -484,11 +1187,9 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
       </div>
       <div class="stack">
         <div class="field">
-          <label>Hinweis für Gemini (optional — gilt für Bridge & API)</label>
+          <label>Hinweis (optional)</label>
           <input type="text" id="sem-hint" class="input" placeholder="z. B. MKL-Plan · Ich bin in Block 4 (Mi 14:00–15:30)" />
         </div>
-
-        <!-- Panel A: Gemini-Pro-Bridge (Zero API needed!) -->
         <div id="sem-panel-bridge" class="stack">
           <p class="xs muted" style="margin:0;">
             1. Prompt kopieren → 2. Zusammen mit deinem Semesterplan-Screenshot in <strong>Gemini Pro</strong> schicken → 3. JSON-Antwort hier einfügen.
@@ -496,14 +1197,12 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
           <div class="row">
             <button type="button" class="btn btn-primary btn-sm" id="sem-copy-prompt">${icon('copy', 13)} Scan-Prompt kopieren</button>
           </div>
-          <textarea id="sem-bridge-paste" class="input mono" style="min-height:110px;" placeholder="JSON-Antwort aus Gemini Pro hier einfügen..."></textarea>
+          <textarea id="sem-bridge-paste" class="input mono" style="min-height:110px;" placeholder="JSON-Antwort hier einfügen..."></textarea>
           <div class="row">
             <button type="button" class="btn btn-primary btn-sm" id="sem-bridge-parse">${icon('check', 13)} Vorschau erzeugen</button>
             <span class="xs muted" id="sem-bridge-status"></span>
           </div>
         </div>
-
-        <!-- Panel B: Direct API -->
         <div id="sem-panel-api" class="stack hidden">
           <div class="field">
             <label>Screenshot / Bild auswählen (PNG, JPG, WebP)</label>
@@ -514,12 +1213,10 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
             <span class="xs muted" id="sem-status"></span>
           </div>
         </div>
-
         <div id="sem-preview" class="hidden stack"></div>
       </div>
     `, (modalEl) => {
       modalEl.querySelector('#m-close')?.addEventListener('click', closeModal);
-
       modalEl.querySelectorAll('[data-sem-mode]').forEach((btn) => {
         btn.addEventListener('click', () => {
           scanMode = btn.getAttribute('data-sem-mode');
@@ -528,17 +1225,15 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
           modalEl.querySelector('#sem-panel-api').classList.toggle('hidden', scanMode !== 'api');
         });
       });
-
       modalEl.querySelector('#sem-copy-prompt')?.addEventListener('click', async () => {
         const hint = modalEl.querySelector('#sem-hint').value.trim();
         try {
           await navigator.clipboard.writeText(buildSemesterScanBridgePrompt(hint));
-          toast('Semesterplan-Prompt kopiert! Jetzt mit Screenshot in Gemini Pro einfügen.', 'ok');
+          toast('Semesterplan-Prompt kopiert!', 'ok');
         } catch {
           toast('Kopieren fehlgeschlagen.', 'err');
         }
       });
-
       modalEl.querySelector('#sem-bridge-parse')?.addEventListener('click', () => {
         const raw = modalEl.querySelector('#sem-bridge-paste').value;
         const st = modalEl.querySelector('#sem-bridge-status');
@@ -551,14 +1246,13 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
           toast(`JSON-Fehler: ${err.message}`, 'err');
         }
       });
-
       modalEl.querySelector('#sem-analyze')?.addEventListener('click', async () => {
         const file = modalEl.querySelector('#sem-file')?.files?.[0];
         if (!file) { toast('Bitte zuerst ein Bild auswählen.', 'err'); return; }
         const statusEl = modalEl.querySelector('#sem-status');
         const btn = modalEl.querySelector('#sem-analyze');
         btn.disabled = true;
-        statusEl.textContent = 'Analysiere Bild mit Gemini...';
+        statusEl.textContent = 'Analysiere Bild...';
         try {
           const base64Data = await new Promise((resolve, reject) => {
             const reader = new FileReader();
@@ -583,18 +1277,7 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
     });
   });
 
-  // Autopilot on Week view
-  root.querySelectorAll('[data-wk-ap-acc]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const s = autopilot[Number(btn.getAttribute('data-wk-ap-acc'))];
-      if (s) { acceptAutopilotSuggestion(s); toast('Zum Rückstand hinzugefügt.', 'ok'); }
-    });
-  });
-  root.querySelectorAll('[data-wk-ap-dis]').forEach((btn) => {
-    btn.addEventListener('click', () => dismissAutopilotSuggestion(btn.getAttribute('data-wk-ap-dis')));
-  });
-
-  // 1-click Calibration apply (#8)
+  // ---------- 1-click Calibration apply, Text Copy, ICS Upload ----------
   root.querySelectorAll('[data-cal-apply]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const id = btn.getAttribute('data-cal-apply');
@@ -606,7 +1289,7 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
       else { mod.liveReviewMinutes = min; }
       store.touchMapKey('modules', id);
       store.save();
-      toast(`${mod.shortName} auf P75 ${min} min kalibriert.`, 'ok');
+      toast(`${mod.shortName} auf P75 ${min} min übernommen.`, 'ok');
     });
   });
 
@@ -616,21 +1299,20 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
     catch { toast('Kopieren fehlgeschlagen.', 'err'); }
   });
 
-  // ICS Upload
   const handleIcs = (input) => {
     input?.addEventListener('change', async () => {
       const f = input.files?.[0];
       if (!f) return;
       closeToolsMenu();
       const res = syncModulesFromIcs(store, await f.text());
-      toast(`KIT-Kalender geladen: ${res.totalEvents} Serientermine, ${res.modulesAdded} neue Fächer.`, 'ok');
+      toast(`Stundenplan geladen: ${res.totalEvents} Serientermine, ${res.modulesAdded} neue Fächer.`, 'ok');
     });
   };
   handleIcs(root.querySelector('#wk-ics-upload'));
   handleIcs(root.querySelector('#wk-ics-upload-2'));
   handleIcs(root.querySelector('#wk-ics-upload-menu'));
 
-  // Checklist actions + 1-Click Day Shift + Drag & Drop + Log-Modal + Undo Toast
+  // ---------- Checklist Actions (shared between List & Calendar views) ----------
   root.querySelectorAll('[data-chk-toggle]').forEach((el) => {
     el.addEventListener('click', () => {
       const updated = toggleChecklistItem(el.getAttribute('data-chk-toggle'));
@@ -651,46 +1333,6 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
       if (res.ok) {
         const targetWd = WEEKDAYS_DE[parseDateStr(res.targetDate).getDay()];
         toast(`Verschoben auf ${targetWd}, ${fmtDateShort(res.targetDate)}.`, 'ok');
-      }
-    });
-  });
-
-  // Desktop Drag & Drop between days
-  let draggedChkId = null;
-  root.querySelectorAll('[data-drag-chk]').forEach((el) => {
-    el.addEventListener('dragstart', (e) => {
-      draggedChkId = el.getAttribute('data-drag-chk');
-      el.classList.add('dragging');
-      if (e.dataTransfer) {
-        e.dataTransfer.effectAllowed = 'move';
-        e.dataTransfer.setData('text/plain', draggedChkId);
-      }
-    });
-    el.addEventListener('dragend', () => {
-      el.classList.remove('dragging');
-      draggedChkId = null;
-      root.querySelectorAll('.day-drop-zone.drag-over').forEach((z) => z.classList.remove('drag-over'));
-    });
-  });
-  root.querySelectorAll('[data-drop-day]').forEach((zone) => {
-    zone.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-      zone.classList.add('drag-over');
-    });
-    zone.addEventListener('dragleave', (e) => {
-      if (!zone.contains(e.relatedTarget)) zone.classList.remove('drag-over');
-    });
-    zone.addEventListener('drop', (e) => {
-      e.preventDefault();
-      zone.classList.remove('drag-over');
-      const id = draggedChkId || e.dataTransfer?.getData('text/plain');
-      const targetDay = zone.getAttribute('data-drop-day');
-      if (!id || !targetDay) return;
-      const res = moveChecklistItemToDate(id, targetDay);
-      if (res.ok) {
-        const wd = WEEKDAYS_DE[parseDateStr(targetDay).getDay()];
-        toast(`Verschoben auf ${wd}, ${fmtDateShort(targetDay)}.`, 'ok');
       }
     });
   });
@@ -721,7 +1363,7 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
     });
   });
 
-  // Backlog actions
+  // ---------- Backlog Actions ----------
   root.querySelector('#bl-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const tEl = root.querySelector('#bl-title');
@@ -740,98 +1382,7 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
     });
   });
 
-  // Custom events modal
-  root.querySelector('#btn-add-custom')?.addEventListener('click', () => {
-    openModal(`
-      <div class="card-header">
-        <h3 class="card-title">Eigener fester Uni-Termin</h3>
-        <button class="icon-btn" id="m-close">${icon('x', 15)}</button>
-      </div>
-      <form id="m-cev-form" class="stack">
-        <div class="field"><label>Bezeichnung</label><input class="input" id="mc-name" placeholder="z. B. TM-Tut oder MKL-Workshop (Block 4)" required /></div>
-        <div class="field-grid">
-          <div class="field">
-            <label>Wiederholung</label>
-            <select class="input" id="mc-rec">
-              <option value="weekly">Wöchentlich</option>
-              <option value="once">Einmaliges Datum</option>
-            </select>
-          </div>
-          <div class="field" id="mc-wd-wrap">
-            <label>Wochentag</label>
-            <select class="input" id="mc-wd">
-              <option value="1">Montag</option>
-              <option value="2">Dienstag</option>
-              <option value="3">Mittwoch</option>
-              <option value="4" selected>Donnerstag</option>
-              <option value="5">Freitag</option>
-              <option value="6">Samstag</option>
-              <option value="0">Sonntag</option>
-            </select>
-          </div>
-          <div class="field hidden" id="mc-dt-wrap">
-            <label>Datum</label>
-            <input type="date" class="input mono" id="mc-dt" value="${today}" />
-          </div>
-        </div>
-        <div class="field-grid">
-          <div class="field"><label>Start</label><input type="time" class="input mono" id="mc-st" value="09:45" required /></div>
-          <div class="field"><label>Ende</label><input type="time" class="input mono" id="mc-en" value="11:15" required /></div>
-        </div>
-        <div class="field-grid">
-          <div class="field">
-            <label>Typ</label>
-            <select class="input" id="mc-type">
-              <option value="exercise">Übung / Tutorium</option>
-              <option value="workshop">Workshop</option>
-              <option value="lecture">Vorlesung</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>Nacharbeit (min, optional)</label>
-            <input type="number" class="input mono" id="mc-rev-min" min="0" max="360" value="0" />
-          </div>
-        </div>
-        <div class="row" style="justify-content:flex-end;"><button type="submit" class="btn btn-primary btn-sm">Speichern</button></div>
-      </form>
-    `, (modalEl) => {
-      modalEl.querySelector('#m-close')?.addEventListener('click', closeModal);
-      const recSel = modalEl.querySelector('#mc-rec');
-      const typeSel = modalEl.querySelector('#mc-type');
-      const revInp = modalEl.querySelector('#mc-rev-min');
-      recSel?.addEventListener('change', () => {
-        const isOnce = recSel.value === 'once';
-        modalEl.querySelector('#mc-wd-wrap').classList.toggle('hidden', isOnce);
-        modalEl.querySelector('#mc-dt-wrap').classList.toggle('hidden', !isOnce);
-      });
-      typeSel?.addEventListener('change', () => {
-        const curVal = Number(revInp.value) || 0;
-        if (typeSel.value === 'lecture' && curVal === 0) revInp.value = '75';
-        else if (typeSel.value !== 'lecture' && curVal === 75) revInp.value = '0';
-      });
-      modalEl.querySelector('#m-cev-form')?.addEventListener('submit', (e) => {
-        e.preventDefault();
-        addCustomEvent({
-          title: modalEl.querySelector('#mc-name').value,
-          recurrence: recSel.value,
-          weekday: modalEl.querySelector('#mc-wd').value,
-          date: modalEl.querySelector('#mc-dt').value,
-          start: modalEl.querySelector('#mc-st').value,
-          end: modalEl.querySelector('#mc-en').value,
-          eventType: typeSel.value,
-          liveReviewMinutes: Math.max(0, Number(revInp.value) || 0)
-        });
-        closeModal();
-        toast('Termin hinzugefügt.', 'ok');
-      });
-    });
-  });
-
-  root.querySelectorAll('[data-del-custom]').forEach((btn) => {
-    btn.addEventListener('click', () => { deleteCustomEvent(btn.getAttribute('data-del-custom')); toast('Termin entfernt.'); });
-  });
-
-  // 1-Klick-Termin-Override Modal (for MKL VL <-> Übung <-> Fällt aus + Attendance)
+  // ---------- Lecture Override Modal (also lets you directly edit Custom Events!) ----------
   root.querySelectorAll('[data-lec-open]').forEach((el) => {
     el.addEventListener('click', () => {
       const uid = el.getAttribute('data-lec-open');
@@ -849,7 +1400,7 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
         <div class="stack">
           <div class="xs muted mono">${lec.start}–${lec.end} (${lec.durationMin} min)${lec.location ? ` · ${esc(lec.location)}` : ''}</div>
           <div class="field">
-            <label>Termin-Typ nur für diesen Tag (z. B. MKL-Wechsel oder Ausfall)</label>
+            <label>Termin-Typ nur für diesen Tag</label>
             <select class="input" id="ov-type">
               <option value="default" ${curOv === 'default' ? 'selected' : ''}>Standard aus Modul-Regel</option>
               <option value="lecture" ${curOv === 'lecture' ? 'selected' : ''}>Vorlesung (Nacharbeit einplanen)</option>
@@ -866,13 +1417,22 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
             </select>
           </div>
           <div class="row-between">
-            ${lec.moduleId ? `<button class="btn btn-sm" id="ov-mod">Allgemeine Modul-Regel</button>` : '<span></span>'}
+            ${lec.isCustom && lec.customId
+              ? `<button class="btn btn-sm" id="ov-edit-custom">Eigener Termin bearbeiten</button>`
+              : lec.moduleId
+                ? `<button class="btn btn-sm" id="ov-mod">Allgemeine Modul-Regel</button>`
+                : '<span></span>'}
             <button class="btn btn-primary btn-sm" id="ov-save">Übernehmen</button>
           </div>
         </div>
       `, (modalEl) => {
         modalEl.querySelector('#m-close')?.addEventListener('click', closeModal);
         modalEl.querySelector('#ov-mod')?.addEventListener('click', () => { closeModal(); openModuleModal(lec.moduleId); });
+        modalEl.querySelector('#ov-edit-custom')?.addEventListener('click', () => {
+          closeModal();
+          const cev = customEvents.find((x) => x.id === lec.customId);
+          if (cev) openCustomEventModal(cev);
+        });
         modalEl.querySelector('#ov-save')?.addEventListener('click', () => {
           setEventOverride(uid, d, modalEl.querySelector('#ov-type').value);
           if (modalEl.querySelector('#ov-type').value !== 'cancelled') {
@@ -885,104 +1445,7 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
     });
   });
 
-  // Add / Edit / Quick-Move Checklist Item Modal (with Catalog Blueprint Picker + Quick Day Chips!)
-  const openCheckItemModal = (existing = null, defaultDate = today) => {
-    const it = existing || { d: defaultDate, timeLabel: '', title: '', kind: 'l', estMin: 45, catalogId: '' };
-    const dayChips = days.map((d) => `
-      <button type="button" class="chip ${d.d === it.d ? 'active' : ''}" data-pick-day="${d.d}">${d.wd} ${fmtDateShort(d.d)}</button>
-    `).join('');
-    openModal(`
-      <div class="card-header">
-        <h3 class="card-title">${existing ? 'Punkt bearbeiten / verschieben' : 'Neuer Checklisten-Punkt'}</h3>
-        <button class="icon-btn" id="m-close">${icon('x', 15)}</button>
-      </div>
-      <form id="m-chk-form" class="stack">
-        ${!existing && calibratedCatalog.length ? `
-          <div class="field">
-            <label>Aus Aufgaben-Katalog vorbefüllen (optional)</label>
-            <select class="input" id="mc-cat-pick">
-              <option value="">— Frei eingeben —</option>
-              ${calibratedCatalog.map((c) => `<option value="${esc(c.id)}">${esc(c.subject)} · ${esc(c.title)} (~${c.effectiveMin}m)</option>`).join('')}
-            </select>
-          </div>
-        ` : ''}
-        <div class="field"><label>Aufgabe</label><input class="input" id="mc-title" value="${esc(it.title)}" placeholder="z. B. HM: neues VL-Video 1 schauen" required /></div>
-        <div class="field">
-          <label>Schnell auf Wochentag legen</label>
-          <div class="chip-row">${dayChips}</div>
-        </div>
-        <div class="field-grid">
-          <div class="field"><label>Tag (Datum)</label><input type="date" class="input mono" id="mc-date" value="${esc(it.d)}" required /></div>
-          <div class="field"><label>Zeit-Hinweis (opt.)</label><input class="input mono" id="mc-time" value="${esc(it.timeLabel || '')}" placeholder="z. B. 10:45 oder Ab 15:30" /></div>
-        </div>
-        <div class="field-grid">
-          <div class="field">
-            <label>Kategorie</label>
-            <select class="input" id="mc-kind">
-              <option value="l" ${it.kind === 'l' ? 'selected' : ''}>Lernen / Video / HA</option>
-              <option value="a" ${it.kind === 'a' ? 'selected' : ''}>Anki</option>
-              <option value="p" ${it.kind === 'p' ? 'selected' : ''}>Vorlesung / Orga</option>
-            </select>
-          </div>
-          <div class="field"><label>Geschätzte Dauer (min)</label><input type="number" class="input mono" id="mc-est" min="0" max="480" value="${it.estMin || 45}" /></div>
-        </div>
-        <div class="row-between">
-          ${existing ? `<button type="button" class="btn btn-sm" id="mc-to-backlog">In Rückstand schieben</button>` : '<span></span>'}
-          <button type="submit" class="btn btn-primary btn-sm">Speichern</button>
-        </div>
-      </form>
-    `, (modalEl) => {
-      modalEl.querySelector('#m-close')?.addEventListener('click', closeModal);
-      let pickedCatalogId = it.catalogId || '';
-
-      modalEl.querySelector('#mc-cat-pick')?.addEventListener('change', (e) => {
-        const cid = e.target.value;
-        const cat = calibratedCatalog.find((c) => c.id === cid);
-        if (!cat) { pickedCatalogId = ''; return; }
-        pickedCatalogId = cat.id;
-        modalEl.querySelector('#mc-title').value = cat.title;
-        modalEl.querySelector('#mc-kind').value = cat.kind || 'l';
-        modalEl.querySelector('#mc-est').value = cat.effectiveMin;
-      });
-
-      modalEl.querySelectorAll('[data-pick-day]').forEach((chip) => {
-        chip.addEventListener('click', () => {
-          const d = chip.getAttribute('data-pick-day');
-          modalEl.querySelector('#mc-date').value = d;
-          modalEl.querySelectorAll('[data-pick-day]').forEach((c) => c.classList.toggle('active', c === chip));
-        });
-      });
-
-      modalEl.querySelector('#mc-to-backlog')?.addEventListener('click', () => {
-        if (existing) {
-          moveChecklistItemToBacklog(existing.id);
-          closeModal();
-          toast('In den offenen Rückstand verschoben.', 'ok', { undo: true });
-        }
-      });
-
-      modalEl.querySelector('#m-chk-form')?.addEventListener('submit', (e) => {
-        e.preventDefault();
-        const nextDate = modalEl.querySelector('#mc-date').value;
-        const patch = {
-          d: nextDate,
-          timeLabel: modalEl.querySelector('#mc-time').value.trim(),
-          title: modalEl.querySelector('#mc-title').value.trim(),
-          kind: modalEl.querySelector('#mc-kind').value,
-          estMin: Number(modalEl.querySelector('#mc-est').value) || 0,
-          catalogId: pickedCatalogId
-        };
-        if (existing) {
-          if (nextDate !== existing.d) moveChecklistItemToDate(existing.id, nextDate, { save: false });
-          updateChecklistItem(existing.id, patch);
-        } else {
-          addChecklistItem(patch);
-        }
-        closeModal();
-      });
-    });
-  };
-
+  // ---------- Checklist Add / Edit / Mobile Menu ----------
   root.querySelectorAll('[data-add-day]').forEach((btn) => btn.addEventListener('click', () => openCheckItemModal(null, btn.getAttribute('data-add-day'))));
   root.querySelectorAll('[data-chk-edit]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -995,7 +1458,7 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
       e.stopPropagation();
       const it = store.state.checklist.find((x) => x.id === btn.getAttribute('data-chk-menu'));
       if (!it) return;
-      const est = estimateChecklistItemMinutes(it, calibratedCatalog);
+      const est = estimateChecklistItemMinutes(it, calibratedCatalog, estBasis);
       const wd = WEEKDAYS_DE[parseDateStr(it.d).getDay()];
       openModal(`
         <div class="card-header">
@@ -1076,7 +1539,7 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
     });
   });
 
-  // Edit day header note
+  // ---------- Day Note & Vormerken ----------
   root.querySelectorAll('[data-edit-note]').forEach((el) => {
     el.addEventListener('click', () => {
       const d = el.getAttribute('data-edit-note');
@@ -1102,7 +1565,6 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
     });
   });
 
-  // Vormerken
   root.querySelector('#rem-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const inp = root.querySelector('#rem-input');
@@ -1111,12 +1573,12 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
   root.querySelectorAll('[data-rem-toggle]').forEach((el) => el.addEventListener('click', () => toggleReminder(el.getAttribute('data-rem-toggle'))));
   root.querySelectorAll('[data-rem-del]').forEach((btn) => btn.addEventListener('click', () => deleteReminder(btn.getAttribute('data-rem-del'))));
 
-  // Module Rule Modal (v2: liveReviewMinutes vs videoStudyMinutes + triggersHomework + homeworkMode)
+  // ---------- Module Rule Modal ----------
   const openModuleModal = (modId = null) => {
     const existing = modId ? store.state.modules[modId] : null;
     const m = existing || {
       id: '', shortName: '', name: '', type: 'V', attendance: 'live',
-      liveReviewMinutes: 75, videoStudyMinutes: 165, createsAnki: true,
+      liveReviewMinutes: 75, videoStudyMinutes: 110, createsAnki: true,
       triggersHomework: false, homeworkMode: 'understanding', ankiDeck: '', notes: ''
     };
     openModal(`
@@ -1138,7 +1600,7 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
         </div>
         <div class="field-grid">
           <div class="field"><label>Nacharbeit nach Live (min)</label><input type="number" class="input mono" id="mm-live-min" min="0" max="480" value="${m.liveReviewMinutes ?? 0}" /></div>
-          <div class="field"><label>Video durcharbeiten (min)</label><input type="number" class="input mono" id="mm-vid-min" min="0" max="480" value="${m.videoStudyMinutes ?? m.studyMinutes ?? 165}" /></div>
+          <div class="field"><label>Video durcharbeiten (min)</label><input type="number" class="input mono" id="mm-vid-min" min="0" max="480" value="${m.videoStudyMinutes ?? m.studyMinutes ?? 110}" /></div>
         </div>
         <label class="row" style="cursor:pointer;">
           <input type="checkbox" id="mm-anki" ${m.createsAnki ? 'checked' : ''} />
@@ -1157,8 +1619,8 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
             </select>
           </div>
         </div>
-        <div class="field"><label>Anki-Deck (optional)</label><input class="input" id="mm-deck" value="${esc(m.ankiDeck || '')}" placeholder="z. B. KIT::Werkstoffkunde" /></div>
-        <div class="field"><label>Notiz für Gemini</label><textarea class="input" id="mm-notes">${esc(m.notes || '')}</textarea></div>
+        <div class="field"><label>Anki-Deck (optional)</label><input class="input" id="mm-deck" value="${esc(m.ankiDeck || '')}" placeholder="z. B. Studium::Werkstoffkunde" /></div>
+        <div class="field"><label>Notiz (optional)</label><textarea class="input" id="mm-notes">${esc(m.notes || '')}</textarea></div>
         <div class="row-between">
           ${existing ? `<button type="button" class="btn btn-sm btn-danger" id="mm-del">Entfernen</button>` : '<span></span>'}
           <button type="submit" class="btn btn-primary btn-sm">Speichern</button>
@@ -1203,30 +1665,33 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
   root.querySelector('#btn-add-module')?.addEventListener('click', () => openModuleModal(null));
   root.querySelectorAll('[data-edit-mod]').forEach((el) => el.addEventListener('click', () => openModuleModal(el.getAttribute('data-edit-mod'))));
 
-  // Task Catalog Blueprint Modal (User can add/edit/delete; AI can only add!)
+  // ---------- Task Catalog Blueprint Modal (User has full control over custom duration; Ø & P75 shown side-by-side!) ----------
   const openCatalogModal = (catId = null) => {
     const existing = catId ? calibratedCatalog.find((c) => c.id === catId) : null;
-    const c = existing || { id: '', subject: '', title: '', act: 'review', kind: 'l', defaultMin: 60, notes: '' };
+    const c = existing || { id: '', subject: '', title: '', act: 'review', kind: 'l', defaultMin: 60, customMin: 60, notes: '' };
     openModal(`
       <div class="card-header">
         <h3 class="card-title">${existing ? 'Katalog-Baustein bearbeiten' : 'Neuer Katalog-Baustein'}</h3>
         <button class="icon-btn" id="m-close">${icon('x', 15)}</button>
       </div>
       ${existing && existing.sampleCount > 0 ? `
-        <div class="xs muted mono" style="margin-bottom:10px;">
-          Bisher ${existing.sampleCount} echte ${existing.sampleCount === 1 ? 'Session' : 'Sessions'} · Oberes Ende (P75): <strong>${existing.upperRealMin} min</strong> (Ø ${existing.avgRealMin} min)
-          ${existing.calibrated ? ' — aktiv für KI-Planung' : ' — ab 2 Sessions automatisch aktiv'}
+        <div class="row-between xs muted mono" style="margin-bottom:10px;padding:7px 10px;border-radius:var(--radius-xs);background:var(--bg-soft);border:1px solid var(--border);gap:8px;flex-wrap:wrap;">
+          <span>Gemessen (${existing.sampleCount}x): <strong>Ø ${existing.avgRealMin}m</strong> · <strong>P75 ${existing.p75RealMin}m</strong></span>
+          <div class="row" style="gap:4px;">
+            <button type="button" class="btn btn-xs" id="mcat-use-avg">Ø übernehmen</button>
+            <button type="button" class="btn btn-xs" id="mcat-use-p75">P75 übernehmen</button>
+          </div>
         </div>
       ` : ''}
       <form id="m-cat-form" class="stack">
         <div class="field-grid">
           <div class="field"><label>Fach / Bereich</label><input class="input" id="mcat-subj" value="${esc(c.subject)}" placeholder="z. B. HM I, TM I, MKL A" required /></div>
-          <div class="field"><label>Start-Dauer (min)</label><input type="number" class="input mono" id="mcat-min" min="5" max="480" value="${c.defaultMin || 60}" required /></div>
+          <div class="field"><label>Eigene Richtzeit (min)</label><input type="number" class="input mono" id="mcat-min" min="5" max="480" value="${c.customMin || c.defaultMin || 60}" required /></div>
         </div>
         <div class="field"><label>Bezeichnung</label><input class="input" id="mcat-title" value="${esc(c.title)}" placeholder="z. B. HM: VL-Video durcharbeiten" required /></div>
         <div class="field-grid">
           <div class="field">
-            <label>Tätigkeit (für Auto-Kalibrierung)</label>
+            <label>Tätigkeit (für Messung)</label>
             <select class="input" id="mcat-act">
               <option value="" ${!c.act ? 'selected' : ''}>Allgemein</option>
               <option value="video" ${c.act === 'video' ? 'selected' : ''}>VL-Video durcharbeiten</option>
@@ -1243,7 +1708,7 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
             </select>
           </div>
         </div>
-        <div class="field"><label>Notiz für KI (optional)</label><input class="input" id="mcat-notes" value="${esc(c.notes || '')}" placeholder="z. B. ohne Abgabedruck, Folien + Karten" /></div>
+        <div class="field"><label>Notiz (optional)</label><input class="input" id="mcat-notes" value="${esc(c.notes || '')}" placeholder="z. B. ohne Abgabedruck, Folien + Karten" /></div>
         <div class="row-between">
           ${existing ? `<button type="button" class="btn btn-sm btn-danger" id="mcat-del">Löschen</button>` : '<span></span>'}
           <button type="submit" class="btn btn-primary btn-sm">Speichern</button>
@@ -1251,6 +1716,13 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
       </form>
     `, (modalEl) => {
       modalEl.querySelector('#m-close')?.addEventListener('click', closeModal);
+      const minInp = modalEl.querySelector('#mcat-min');
+      modalEl.querySelector('#mcat-use-avg')?.addEventListener('click', () => {
+        if (existing?.avgRealMin) minInp.value = existing.avgRealMin;
+      });
+      modalEl.querySelector('#mcat-use-p75')?.addEventListener('click', () => {
+        if (existing?.p75RealMin) minInp.value = existing.p75RealMin;
+      });
       modalEl.querySelector('#mcat-del')?.addEventListener('click', () => {
         store.deleteTaskCatalogItem(existing.id);
         closeModal();
@@ -1264,7 +1736,7 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
           title: modalEl.querySelector('#mcat-title').value,
           act: modalEl.querySelector('#mcat-act').value,
           kind: modalEl.querySelector('#mcat-kind').value,
-          defaultMin: modalEl.querySelector('#mcat-min').value,
+          defaultMin: minInp.value,
           notes: modalEl.querySelector('#mcat-notes').value
         });
         closeModal();
@@ -1276,5 +1748,11 @@ export function renderWeekView(root, { toast, navigate, openModal, closeModal, p
   root.querySelector('#btn-add-catalog')?.addEventListener('click', () => openCatalogModal(null));
   root.querySelectorAll('[data-edit-cat]').forEach((btn) => {
     btn.addEventListener('click', () => openCatalogModal(btn.getAttribute('data-edit-cat')));
+  });
+  root.querySelectorAll('[data-plan-cat]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cat = calibratedCatalog.find((x) => x.id === btn.getAttribute('data-plan-cat'));
+      if (cat) openCheckItemModal(null, today, '', cat);
+    });
   });
 }

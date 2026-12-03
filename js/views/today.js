@@ -388,7 +388,7 @@ export function renderTodayView(root, ctx) {
               Besuchte Live-Vorlesungen werden automatisch als <strong>Vorlesung / Produktiv</strong> gezählt.
             </div>
           ` : `
-            <div class="small muted">Heute keine Termine im KIT-Kalender. ${!store.state.icsRaw ? 'Lade deine .ics-Datei unter Wochenplan oder Einstellungen.' : ''}</div>
+            <div class="small muted">Heute keine Termine im Stundenplan. ${!store.state.icsRaw ? 'Lade deine .ics-Datei unter Wochenplan oder Einstellungen.' : ''}</div>
           `}
         </section>
 
