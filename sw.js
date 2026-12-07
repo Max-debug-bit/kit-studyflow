@@ -1,4 +1,4 @@
-const CACHE_NAME = 'studyflow-v24';
+const CACHE_NAME = 'studyflow-v25';
 const ASSETS = [
   './',
   './index.html',
@@ -15,6 +15,7 @@ const ASSETS = [
   './js/anki.js',
   './js/gemini.js',
   './js/charts.js',
+  './js/stats-analytics.js',
   './js/views/today.js',
   './js/views/week.js',
   './js/views/week-calendar.js',

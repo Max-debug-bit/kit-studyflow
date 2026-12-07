@@ -591,3 +591,234 @@ export function bindChartTooltips(container) {
     });
   });
 }
+
+// ---------- StudyFlow v25: Visual Cockpit Charts (Mini Rings, Sparkbars, Weekly Burn-Down, Estimate Accuracy) ----------
+
+export function renderMiniRingSVG(pct = 0, color = 'var(--kit)', { size = 86, stroke = 8, centerTop = '', centerSub = '' } = {}) {
+  const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+  const r = (size - stroke) / 2;
+  const cx = size / 2;
+  const circ = 2 * Math.PI * r;
+  const dash = (clamped / 100) * circ;
+  return `
+    <svg viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" class="mini-ring-svg" aria-label="${Math.round(clamped)} Prozent">
+      <circle cx="${cx}" cy="${cx}" r="${r.toFixed(1)}" fill="none" stroke="var(--bg-soft)" stroke-width="${stroke}" />
+      <circle cx="${cx}" cy="${cx}" r="${r.toFixed(1)}" fill="none" stroke="${color}" stroke-width="${stroke}"
+        stroke-linecap="round"
+        stroke-dasharray="${dash.toFixed(1)} ${circ.toFixed(1)}"
+        transform="rotate(-90 ${cx} ${cx})" />
+      ${centerTop ? `<text x="${cx}" y="${centerSub ? (cx - 2).toFixed(1) : (cx + 5).toFixed(1)}" text-anchor="middle" font-size="15" font-weight="750" font-family="var(--mono)" fill="var(--text)">${escapeHtml(centerTop)}</text>` : ''}
+      ${centerSub ? `<text x="${cx}" y="${(cx + 12).toFixed(1)}" text-anchor="middle" font-size="9" fill="var(--text-soft)">${escapeHtml(centerSub)}</text>` : ''}
+    </svg>
+  `;
+}
+
+export function renderWeekPaceSparkSVG(spark = [], color = 'var(--learn)') {
+  if (!Array.isArray(spark) || spark.length < 2) return '';
+  const W = 132, H = 36;
+  const maxV = Math.max(30, ...spark.map((p) => Number(p.val) || 0));
+  const slot = W / spark.length;
+  const barW = Math.max(8, slot - 5);
+  return `
+    <svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" class="radar-spark-svg" aria-hidden="true">
+      ${spark.map((p, i) => {
+        const val = Math.max(0, Number(p.val) || 0);
+        const h = Math.max(3, (val / maxV) * (H - 8));
+        const x = i * slot + (slot - barW) / 2;
+        const y = H - h - 2;
+        return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${p.current ? color : 'var(--border-strong)'}" opacity="${p.current ? '1' : '0.68'}"><title>${escapeHtml(p.lbl)}: ${fmtMin(val)}</title></rect>`;
+      }).join('')}
+    </svg>
+  `;
+}
+
+export function renderWeeklyBurndownSVG(wl) {
+  if (!wl || !Array.isArray(wl.days) || !wl.days.length) return '';
+  const W = 580, H = 228;
+  const padL = 44, padR = 16, padT = 18, padB = 34;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const days = wl.days;
+
+  // 8 x-points: Start (Mo 00:00 = index 0) + after each day Mo..So (indices 1..7)
+  const maxRemMin = Math.max(
+    120,
+    wl.totalExpectedMin || 0,
+    ...days.map((d) => Math.max(d.doneMin + d.scheduledOpenMin + d.ankiRemMin, d.actualRem || 0, d.projectedRem || 0))
+  );
+  const maxH = Math.max(2, Math.ceil((maxRemMin / 60) * 1.1));
+  const yMaxMin = maxH * 60;
+
+  const slotW = plotW / 7;
+  const xDayCenter = (i) => padL + i * slotW + slotW / 2;
+  const xPoint = (idx0to7) => padL + (plotW * idx0to7) / 7;
+  const yOf = (min) => padT + plotH - (Math.max(0, min) / yMaxMin) * plotH;
+
+  // Ideal line from (0, totalExpectedMin) -> (activeEnd, 0)
+  const idealPts = [
+    `${xPoint(0).toFixed(1)},${yOf(wl.totalExpectedMin).toFixed(1)}`,
+    ...days.map((d, i) => `${xPoint(i + 1).toFixed(1)},${yOf(d.idealRem).toFixed(1)}`)
+  ].join(' ');
+
+  // Actual remaining burn-down points (Mo start through today)
+  const actualCoords = [{ x: xPoint(0), y: yOf(wl.totalExpectedMin) }];
+  let lastActualIdx = 0;
+  let lastActualRem = wl.totalExpectedMin;
+  days.forEach((d, i) => {
+    if (d.actualRem !== null && d.actualRem !== undefined) {
+      actualCoords.push({ x: xPoint(i + 1), y: yOf(d.actualRem), d, i });
+      lastActualIdx = i + 1;
+      lastActualRem = d.actualRem;
+    }
+  });
+
+  // Projected remaining line (from today -> Sunday)
+  const projCoords = [{ x: xPoint(lastActualIdx), y: yOf(lastActualRem) }];
+  days.forEach((d, i) => {
+    if (i + 1 > lastActualIdx && d.projectedRem !== null && d.projectedRem !== undefined) {
+      projCoords.push({ x: xPoint(i + 1), y: yOf(d.projectedRem), d, i });
+    }
+  });
+
+  const actualPoly = actualCoords.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+  const actualArea = actualCoords.length >= 2
+    ? `${actualCoords[0].x.toFixed(1)},${(padT + plotH).toFixed(1)} ${actualPoly} ${actualCoords[actualCoords.length - 1].x.toFixed(1)},${(padT + plotH).toFixed(1)}`
+    : '';
+  const projPoly = projCoords.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+
+  const yTicks = [0, 0.5, 1];
+  const barW = Math.min(28, slotW * 0.42);
+
+  return `
+    <svg viewBox="0 0 ${W} ${H}" aria-label="Wochen-Restaufwand Burn-Down Graph">
+      <defs>
+        <linearGradient id="sfBurnGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--learn)" stop-opacity="0.24" />
+          <stop offset="100%" stop-color="var(--learn)" stop-opacity="0.01" />
+        </linearGradient>
+      </defs>
+
+      ${yTicks.map((t) => {
+        const hrs = Math.round(maxH * t * 10) / 10;
+        const y = yOf(hrs * 60);
+        return `
+          <line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--border)" stroke-dasharray="3 3" />
+          <text x="${padL - 7}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-size="10" font-family="var(--mono)" fill="var(--text-soft)">${hrs}h</text>
+        `;
+      }).join('')}
+
+      <!-- Subtle Daily Bars (Done vs Planned Open) -->
+      ${days.map((d, i) => {
+        const cx = xDayCenter(i);
+        const x = cx - barW / 2;
+        const yBase = padT + plotH;
+        const hDone = (d.doneMin / yMaxMin) * plotH;
+        const hPlan = ((d.scheduledOpenMin + d.ankiRemMin) / yMaxMin) * plotH;
+        const remAfter = d.actualRem !== null ? d.actualRem : d.projectedRem;
+        const tip = `${d.wd} (${fmtDateShort(d.d)}) · Geschafft: ${fmtMin(d.doneMin)} · Offen geplant: ${fmtMin(d.scheduledOpenMin)}${d.ankiRemMin > 0 ? ` (+${d.ankiRemMin}m Anki)` : ''} · Rest danach: ~${fmtMin(remAfter || 0)}`;
+        return `
+          <g class="bar-hit" data-tip="${escapeHtml(tip)}" style="cursor:pointer;">
+            <rect x="${(cx - slotW / 2).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH}" fill="${d.isToday ? 'rgba(96, 165, 250, 0.05)' : 'transparent'}" />
+            ${hDone > 0 ? `<rect x="${x.toFixed(1)}" y="${(yBase - hDone).toFixed(1)}" width="${barW.toFixed(1)}" height="${hDone.toFixed(1)}" rx="3" fill="var(--kit)" opacity="0.48" />` : ''}
+            ${hPlan > 0 ? `<rect x="${x.toFixed(1)}" y="${(yBase - hDone - hPlan).toFixed(1)}" width="${barW.toFixed(1)}" height="${hPlan.toFixed(1)}" rx="3" fill="var(--learn)" opacity="0.24" stroke="var(--learn)" stroke-width="0.9" stroke-dasharray="2 2" />` : ''}
+            <text x="${cx.toFixed(1)}" y="${H - 12}" text-anchor="middle" font-size="10" font-weight="${d.isToday ? '700' : '500'}" font-family="var(--mono)" fill="${d.isToday ? 'var(--learn)' : 'var(--text-soft)'}">${d.wd}${d.isToday ? '•' : ''}</text>
+          </g>
+        `;
+      }).join('')}
+
+      <!-- Ideal Pace Reference Line -->
+      <polyline fill="none" stroke="var(--text-soft)" stroke-width="1.3" stroke-dasharray="4 4" opacity="0.55" points="${idealPts}" />
+
+      <!-- Actual Burn-Down Area & Curve -->
+      ${actualArea ? `<polygon fill="url(#sfBurnGrad)" points="${actualArea}" pointer-events="none" />` : ''}
+      ${actualCoords.length >= 2 ? `<polyline fill="none" stroke="var(--learn)" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" points="${actualPoly}" pointer-events="none" />` : ''}
+
+      <!-- Projected Remaining Line -->
+      ${projCoords.length >= 2 ? `<polyline fill="none" stroke="var(--purple)" stroke-width="2.1" stroke-dasharray="5 4" stroke-linejoin="round" stroke-linecap="round" points="${projPoly}" pointer-events="none" />` : ''}
+
+      <!-- Burn-down Dots -->
+      ${actualCoords.map((p, idx) => `
+        <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${idx === actualCoords.length - 1 ? '4.5' : '3'}" fill="var(--learn)" stroke="var(--bg-elev)" stroke-width="1.4" pointer-events="none" />
+      `).join('')}
+      ${projCoords.slice(1).map((p) => `
+        <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="2.8" fill="var(--purple)" stroke="var(--bg-elev)" stroke-width="1.2" pointer-events="none" />
+      `).join('')}
+    </svg>
+  `;
+}
+
+export function renderEstimateAccuracySVG(groups = []) {
+  if (!Array.isArray(groups) || !groups.length) return '';
+  const rowH = 40;
+  const padL = 152, padR = 54, padT = 14, padB = 22;
+  const W = 560;
+  const H = padT + groups.length * rowH + padB;
+  const plotW = W - padL - padR;
+  const maxMin = Math.max(60, ...groups.map((g) => Math.max(g.estMin, g.avgActualMin, g.p75ActualMin || 0))) * 1.1;
+  const xOf = (m) => padL + (Math.max(0, m) / maxMin) * plotW;
+
+  const ticks = [0, 0.5, 1];
+
+  return `
+    <svg viewBox="0 0 ${W} ${H}" aria-label="Schätzung vs. Echte Dauer">
+      ${ticks.map((t) => {
+        const mins = Math.round((maxMin * t) / 15) * 15;
+        const x = xOf(mins);
+        return `
+          <line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${H - padB}" stroke="var(--border)" stroke-dasharray="3 3" />
+          <text x="${x.toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="9.5" font-family="var(--mono)" fill="var(--text-soft)">${mins}m</text>
+        `;
+      }).join('')}
+
+      ${groups.map((g, i) => {
+        const yTop = padT + i * rowH + 5;
+        const barH = 11;
+        const wEst = Math.max(3, xOf(g.estMin) - padL);
+        const wAct = Math.max(3, xOf(g.avgActualMin) - padL);
+        const xP75 = g.p75ActualMin > 0 ? xOf(g.p75ActualMin) : null;
+        const actColor = Math.abs(g.biasPct) <= 15
+          ? 'var(--kit)'
+          : g.biasMin > 0
+            ? (g.biasPct >= 30 ? 'var(--danger)' : 'var(--prod)')
+            : 'var(--learn)';
+        const deltaTxt = `${g.biasMin >= 0 ? '+' : ''}${g.biasMin}m`;
+        const shortLbl = g.label.length > 22 ? `${g.label.slice(0, 21)}…` : g.label;
+        const tip = `${g.label} (${g.count}x) · Geschätzt: ${g.estMin}m · Echt Ø: ${g.avgActualMin}m (${g.biasPct >= 0 ? '+' : ''}${g.biasPct} %) · P75: ${g.p75ActualMin}m`;
+
+        return `
+          <g class="bar-hit" data-tip="${escapeHtml(tip)}" style="cursor:pointer;">
+            <rect x="0" y="${yTop - 3}" width="${W}" height="${rowH - 2}" fill="transparent" />
+            <text x="${padL - 8}" y="${yTop + 14}" text-anchor="end" font-size="10.5" font-weight="580" fill="var(--text)">${escapeHtml(shortLbl)}</text>
+            <!-- Estimated bar (top, muted outline) -->
+            <rect x="${padL}" y="${yTop}" width="${wEst.toFixed(1)}" height="${barH}" rx="3" fill="var(--bg-soft)" stroke="var(--text-soft)" stroke-width="1.1" />
+            <!-- Actual avg bar (bottom, semantic color) -->
+            <rect x="${padL}" y="${yTop + barH + 3}" width="${wAct.toFixed(1)}" height="${barH}" rx="3" fill="${actColor}" opacity="0.92" />
+            <!-- P75 upper-end marker -->
+            ${xP75 !== null && g.count >= 2 ? `<circle cx="${xP75.toFixed(1)}" cy="${(yTop + barH + 3 + barH / 2).toFixed(1)}" r="3.4" fill="var(--purple)" stroke="var(--bg-elev)" stroke-width="1.1" />` : ''}
+            <!-- Delta label -->
+            <text x="${W - 4}" y="${yTop + 16}" text-anchor="end" font-size="10" font-weight="650" font-family="var(--mono)" fill="${actColor}">${deltaTxt}</text>
+          </g>
+        `;
+      }).join('')}
+    </svg>
+  `;
+}
+
+export function renderSubjectSpectrumSVG(rows = [], totalMin = 0) {
+  if (!Array.isArray(rows) || !rows.length || totalMin <= 0) return '';
+  const palette = ['var(--learn)', 'var(--anki)', 'var(--kit)', 'var(--purple)', 'var(--prod)', 'var(--gold)'];
+  const W = 560, H = 16;
+  let cursor = 0;
+  const active = rows.filter((r) => r.investMin > 0);
+  return `
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:14px;display:block;border-radius:999px;overflow:hidden;" aria-label="Fach-Verteilung">
+      ${active.map((r, i) => {
+        const w = (r.investMin / totalMin) * W;
+        const x = cursor;
+        cursor += w;
+        const pct = Math.round((r.investMin / totalMin) * 100);
+        return `<rect class="bar-hit" data-tip="${escapeHtml(r.subject)}: ${fmtMin(r.investMin)} (${pct} %)" x="${x.toFixed(1)}" y="0" width="${Math.max(2, w - 1).toFixed(1)}" height="${H}" fill="${palette[i % palette.length]}" style="cursor:pointer;" />`;
+      }).join('')}
+    </svg>
+  `;
+}

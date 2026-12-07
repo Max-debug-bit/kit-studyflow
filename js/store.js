@@ -202,6 +202,44 @@ export function normalizeTodayOrder(order) {
   return out;
 }
 
+export const DEFAULT_STATS_ORDER = [
+  'radar',
+  'workload',
+  'accuracy',
+  'subjects',
+  'history',
+  'anki',
+  'wake',
+  'records',
+  'patterns',
+  'caffeine'
+];
+
+export const DEFAULT_STATS_COLLAPSED = {
+  wake: true,
+  records: true,
+  patterns: true,
+  caffeine: true
+};
+
+export function normalizeStatsOrder(order) {
+  const validSet = new Set(DEFAULT_STATS_ORDER);
+  const seen = new Set();
+  const out = [];
+  if (Array.isArray(order)) {
+    for (const k of order) {
+      if (validSet.has(k) && !seen.has(k)) {
+        seen.add(k);
+        out.push(k);
+      }
+    }
+  }
+  for (const k of DEFAULT_STATS_ORDER) {
+    if (!seen.has(k)) out.push(k);
+  }
+  return out;
+}
+
 export function createDefaultState() {
   return {
     // Fokus-Tracker compatible core fields
@@ -234,7 +272,10 @@ export function createDefaultState() {
       weekCatalogOpen: false,
       weekModulesOpen: false,
       plannerApiOpen: false,
-      todayOrder: [...DEFAULT_TODAY_ORDER]
+      todayOrder: [...DEFAULT_TODAY_ORDER],
+      statsOrder: [...DEFAULT_STATS_ORDER],
+      statsCollapsed: { ...DEFAULT_STATS_COLLAPSED },
+      statsMutedSignals: []
     },
 
     // StudyFlow extensions (schemaVersion 2)
@@ -502,7 +543,14 @@ class Store {
     const merged = {
       ...def,
       ...data,
-      ui: { ...def.ui, ...(data.ui || {}), todayOrder: normalizeTodayOrder(data.ui?.todayOrder) },
+      ui: {
+        ...def.ui,
+        ...(data.ui || {}),
+        todayOrder: normalizeTodayOrder(data.ui?.todayOrder),
+        statsOrder: normalizeStatsOrder(data.ui?.statsOrder),
+        statsCollapsed: { ...DEFAULT_STATS_COLLAPSED, ...(data.ui?.statsCollapsed || {}) },
+        statsMutedSignals: Array.isArray(data.ui?.statsMutedSignals) ? data.ui.statsMutedSignals : []
+      },
       anki: { ...def.anki, ...(data.anki || {}) },
       planningPrefs: { ...def.planningPrefs, ...(data.planningPrefs || {}) },
       ai: { ...def.ai, ...(data.ai || {}) },
