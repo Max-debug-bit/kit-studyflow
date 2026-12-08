@@ -36,15 +36,15 @@ import {
   computeWeeklyRemainingWorkload,
   computeEstimateAccuracyAnalytics
 } from '../stats-analytics.js';
-import { getAnkiReviewAnalytics } from '../anki.js';
+import { getAnkiReviewAnalytics, buildAnkiTimelineSeries } from '../anki.js';
 import { getAttendedUniMinutesBySubject } from '../checklist.js';
 import { icon } from '../icons.js';
 
 let historyRange = 14;
 let subjectRangeDays = 0; // 0 = Gesamt, 30 = 30T, 7 = 7T
 let includeUniInSubject = false;
-let ankiGraphMode = 'all'; // 'all' | 'brg' | 'total'
-let ankiGraphLimit = 30;   // 30 | 0 (Alle)
+let ankiGraphMode = 'all';   // 'all' | 'brg' | 'total'
+let ankiGraphRange = '7d';   // '1d' | '7d' | '14d' | '30d' | 'all'
 let statsLayoutEdit = false;
 let radarShowAllOpen = false;
 let workloadBasisOverride = null; // null = store.getEstBasis()
@@ -194,7 +194,8 @@ export function renderStatsView(root, { toast } = {}) {
   const calibration = store.getCalibrationSummary();
   const load7 = store.getLoadSummary7d(today);
   const ankiRev = getAnkiReviewAnalytics(today);
-  const shownAnkiSyncs = ankiGraphLimit > 0 ? ankiRev.syncHistory.slice(-ankiGraphLimit) : ankiRev.syncHistory;
+  const ankiTimeline = buildAnkiTimelineSeries({ range: ankiGraphRange, nowMs: now.getTime() });
+  const hasAnkiTimelineData = ankiTimeline.points.length > 0 || ankiTimeline.dailyBars.some((b) => b.cardsDone > 0);
   const ps = ankiRev.paceStats;
   const hasRealPace = Boolean(ps && (ps.cntNew + ps.cntLearn + ps.cntRev) >= 10);
 
@@ -621,23 +622,21 @@ export function renderStatsView(root, { toast } = {}) {
     anki: renderCardShell({
       key: 'anki',
       ico: 'activity',
-      title: 'Anki-Sync-Verlauf &amp; Tempo',
+      title: 'Anki-Verlauf &amp; Tempo',
       badgeHtml: `<span class="pill anki mono">7T: ${fmtMin(ankiRev.weekMin)}${ankiRev.avgSecPerCard > 0 ? ` · Ø ${ankiRev.avgSecPerCard}s` : ''}</span>`,
       bodyHtml: `
         <div class="row-between" style="margin-bottom:10px;gap:8px;flex-wrap:wrap;">
-          <div class="xs muted">Jeder Sync erzeugt einen Punkt · Blau (Neu), Rot (Lernen), Grün (Wiederholen) &amp; Gesamt</div>
-          <div class="row" style="gap:6px;">
-            <div class="segmented">
-              <button type="button" data-anki-gm="all" class="${ankiGraphMode === 'all' ? 'active' : ''}">Alle + Ges.</button>
-              <button type="button" data-anki-gm="brg" class="${ankiGraphMode === 'brg' ? 'active' : ''}">Nur B·R·G</button>
-              <button type="button" data-anki-gm="total" class="${ankiGraphMode === 'total' ? 'active' : ''}">Nur Ges.</button>
-            </div>
-            ${ankiRev.syncHistory.length > 30 ? `
-              <div class="segmented">
-                <button type="button" data-anki-lim="30" class="${ankiGraphLimit === 30 ? 'active' : ''}">30</button>
-                <button type="button" data-anki-lim="0" class="${ankiGraphLimit === 0 ? 'active' : ''}">Alle</button>
-              </div>
-            ` : ''}
+          <div class="segmented" role="group" aria-label="Anki Zeitfenster">
+            <button type="button" data-anki-rng="1d" class="${ankiGraphRange === '1d' ? 'active' : ''}">Heute</button>
+            <button type="button" data-anki-rng="7d" class="${ankiGraphRange === '7d' ? 'active' : ''}">7 T</button>
+            <button type="button" data-anki-rng="14d" class="${ankiGraphRange === '14d' ? 'active' : ''}">14 T</button>
+            <button type="button" data-anki-rng="30d" class="${ankiGraphRange === '30d' ? 'active' : ''}">30 T</button>
+            <button type="button" data-anki-rng="all" class="${ankiGraphRange === 'all' ? 'active' : ''}">Alle</button>
+          </div>
+          <div class="segmented" role="group" aria-label="Anki Kurven-Modus">
+            <button type="button" data-anki-gm="all" class="${ankiGraphMode === 'all' ? 'active' : ''}">Alle + Ges.</button>
+            <button type="button" data-anki-gm="brg" class="${ankiGraphMode === 'brg' ? 'active' : ''}">Nur B·R·G</button>
+            <button type="button" data-anki-gm="total" class="${ankiGraphMode === 'total' ? 'active' : ''}">Nur Ges.</button>
           </div>
         </div>
 
@@ -671,19 +670,20 @@ export function renderStatsView(root, { toast } = {}) {
           </div>
         ` : ''}
 
-        ${shownAnkiSyncs.length ? `
+        ${hasAnkiTimelineData ? `
           <div class="legend" style="margin-bottom:6px;">
-            ${ankiGraphMode !== 'brg' ? `<span class="legend-item"><span class="legend-dot" style="background:var(--anki)"></span>Gesamt fällig</span>` : ''}
+            ${ankiGraphMode !== 'brg' ? `<span class="legend-item"><span class="legend-dot" style="background:var(--anki)"></span>Fällig gesamt</span>` : ''}
             ${ankiGraphMode !== 'total' ? `
               <span class="legend-item"><span class="legend-dot" style="background:var(--learn)"></span>Blau</span>
               <span class="legend-item"><span class="legend-dot" style="background:var(--danger)"></span>Rot</span>
               <span class="legend-item"><span class="legend-dot" style="background:var(--kit)"></span>Grün</span>
             ` : ''}
-            <span class="xs soft">(${shownAnkiSyncs.length} Punkte)</span>
+            <span class="legend-item"><span class="legend-dot" style="background:var(--kit);opacity:0.35;border:1px dashed var(--kit);"></span>Erledigt/Tag (inkl. AnkiDroid)</span>
+            ${ankiTimeline.reconstructedCount > 0 ? `<span class="xs soft">○ = 04:00-Start / AnkiDroid rekonstruiert</span>` : ''}
           </div>
-          <div class="chart-box">${renderAnkiSyncChartSVG(shownAnkiSyncs, { mode: ankiGraphMode })}</div>
-          <div class="chart-tooltip">Tippe oder fahre über einen Sync-Punkt für Datum, Differenz &amp; B/R/G-Werte.</div>
-        ` : '<div class="small muted">Noch keine Sync-Punkte aufgezeichnet.</div>'}
+          <div class="chart-box">${renderAnkiSyncChartSVG(ankiTimeline, { mode: ankiGraphMode })}</div>
+          <div class="chart-tooltip">Proportionale Zeitachse · Tippe auf Punkte oder Tagesbalken für exakte Fällig- &amp; AnkiDroid-Zahlen.</div>
+        ` : '<div class="small muted">Noch keine Anki-Daten vorhanden. Starte einmal den Sync bei geöffnetem Anki.</div>'}
       `
     }),
 
@@ -1116,9 +1116,9 @@ export function renderStatsView(root, { toast } = {}) {
     });
   });
 
-  root.querySelectorAll('[data-anki-lim]').forEach((btn) => {
+  root.querySelectorAll('[data-anki-rng]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      ankiGraphLimit = Number(btn.getAttribute('data-anki-lim')) || 0;
+      ankiGraphRange = btn.getAttribute('data-anki-rng') || '7d';
       renderStatsView(root, { toast });
     });
   });

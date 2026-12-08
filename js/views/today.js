@@ -39,6 +39,7 @@ import {
 import {
   getAnkiLoadSummary,
   getAnkiReviewAnalytics,
+  buildAnkiTimelineSeries,
   syncAnkiConnect,
   syncDayAnkiFromRevlog,
   setManualAnki,
@@ -61,6 +62,7 @@ let selectedTimerKind = 'l';
 let selectedTimerMin = 45;
 let activeTimerTick = null;
 let layoutEditMode = false;
+let todayAnkiRange = '7d';
 
 const TODAY_SECTION_LABELS = {
   ring: 'Tagesring',
@@ -122,7 +124,8 @@ export function renderTodayView(root, ctx) {
       };
   const anki = getAnkiLoadSummary();
   const ankiRev = ui.d_anki_card ? getAnkiReviewAnalytics(today) : null;
-  const recentAnkiSyncs = ankiRev ? ankiRev.syncHistory.slice(-20) : [];
+  const todayAnkiTimeline = ui.d_anki_card ? buildAnkiTimelineSeries({ range: todayAnkiRange, nowMs: now.getTime() }) : null;
+  const hasTodayAnkiTimeline = Boolean(todayAnkiTimeline && (todayAnkiTimeline.points.length > 0 || todayAnkiTimeline.dailyBars.some((b) => b.cardsDone > 0)));
   const calibratedCatalog = store.getCalibratedTaskCatalog();
   const minDailyAnki = Math.max(10, Number(store.state.anki.minDailyAnkiMin) || 30);
   const ankiSyncedToday = Boolean(anki.lastSyncAt && toDateStr(new Date(anki.lastSyncAt)) === today);
@@ -405,14 +408,19 @@ export function renderTodayView(root, ctx) {
               </div>
             ` : ''}
 
-            ${recentAnkiSyncs.length ? `
+            ${hasTodayAnkiTimeline ? `
               <div style="margin-bottom:10px;">
-                <div class="row-between xs soft" style="margin-bottom:4px;">
-                  <span>Sync-Verlauf (Blau · Rot · Grün + Gesamt)</span>
-                  <span class="mono">${recentAnkiSyncs.length} ${recentAnkiSyncs.length === 1 ? 'Punkt' : 'Punkte'}</span>
+                <div class="row-between xs soft" style="margin-bottom:6px;gap:6px;flex-wrap:wrap;">
+                  <span>Anki-Verlauf (Zeitachse · inkl. 04:00 &amp; AnkiDroid)</span>
+                  <div class="segmented">
+                    <button type="button" data-today-anki-rng="1d" class="${todayAnkiRange === '1d' ? 'active' : ''}">Heute</button>
+                    <button type="button" data-today-anki-rng="7d" class="${todayAnkiRange === '7d' ? 'active' : ''}">7T</button>
+                    <button type="button" data-today-anki-rng="14d" class="${todayAnkiRange === '14d' ? 'active' : ''}">14T</button>
+                    <button type="button" data-today-anki-rng="30d" class="${todayAnkiRange === '30d' ? 'active' : ''}">30T</button>
+                  </div>
                 </div>
-                <div class="chart-box">${renderAnkiSyncChartSVG(recentAnkiSyncs, { mode: 'all', compact: true })}</div>
-                <div class="chart-tooltip">Tippe auf einen Sync-Punkt für Uhrzeit & Kartenstände.</div>
+                <div class="chart-box">${renderAnkiSyncChartSVG(todayAnkiTimeline, { mode: 'all', compact: true })}</div>
+                <div class="chart-tooltip">Tippe auf einen Punkt oder Balken für Fällig- &amp; AnkiDroid-Zahlen.</div>
               </div>
             ` : ''}
 
@@ -1168,6 +1176,12 @@ export function renderTodayView(root, ctx) {
   });
   root.querySelector('#btn-anki-sync')?.addEventListener('click', triggerAnkiSync);
   root.querySelector('#btn-anki-row-sync')?.addEventListener('click', triggerAnkiSync);
+  root.querySelectorAll('[data-today-anki-rng]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      todayAnkiRange = btn.getAttribute('data-today-anki-rng') || '7d';
+      renderTodayView(root, ctx);
+    });
+  });
   root.querySelector('#btn-anki-mobile-hint')?.addEventListener('click', () => {
     toast('Sync am Laptop mit geöffnetem Anki — am Handy wird der Stand per Cloud-Sync übernommen (oder unter Anki-Details manuell eintragen).');
   });

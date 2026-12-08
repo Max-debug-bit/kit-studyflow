@@ -5,6 +5,7 @@ import {
   toDateStr,
   toTimeStr,
   addDays,
+  parseDateStr,
   filterLeafAnkiDecks,
   isAnkiDeckExcluded
 } from './store.js';
@@ -13,8 +14,14 @@ const MAX_SYNC_HISTORY = 180;
 const REVLOG_LOOKBACK_DAYS = 180;
 const ANKI_DAY_ROLLOVER_HOURS = 4; // Matches Anki Desktop default (04:00 AM study-day cutoff)
 
-function ankiStudyDateStr(ms) {
+export function ankiStudyDateStr(ms) {
   return toDateStr(new Date(ms - ANKI_DAY_ROLLOVER_HOURS * 3600 * 1000));
+}
+
+function ankiStudyDayStartMs(dStr) {
+  const dt = parseDateStr(dStr);
+  dt.setHours(ANKI_DAY_ROLLOVER_HOURS, 0, 0, 0);
+  return dt.getTime();
 }
 
 async function ankiInvoke(action, params = {}, url = null, timeoutMs = 8000) {
@@ -70,11 +77,26 @@ export function recordAnkiSyncPoint(summary, ts = Date.now()) {
   const estMin = Math.max(0, Number(summary.estMinutes) || 0);
 
   const last = hist[hist.length - 1];
-  // Avoid accidental double-click duplicates within 15s when card counts did not change
-  if (last && Math.abs(ts - last.ts) < 15000 && last.b === b && last.r === r && last.g === g) {
-    last.ts = ts;
-    last.estMin = estMin;
-    return;
+  const curStudyDay = ankiStudyDateStr(ts);
+  const sameStudyDay = Boolean(last && ankiStudyDateStr(last.ts) === curStudyDay);
+
+  if (sameStudyDay) {
+    // 1. Never create noisy duplicate points on the same study day when counts haven't changed
+    if (last.b === b && last.r === r && last.g === g) {
+      last.ts = ts;
+      last.estMin = estMin;
+      return;
+    }
+    // 2. Coalesce rapid successive sync clicks (< 5 min) in-place instead of cluttering the graph
+    if (Math.abs(ts - last.ts) < 5 * 60 * 1000) {
+      last.ts = ts;
+      last.b = b;
+      last.r = r;
+      last.g = g;
+      last.tot = tot;
+      last.estMin = estMin;
+      return;
+    }
   }
 
   hist.push({ ts, b, r, g, tot, estMin });
@@ -255,6 +277,8 @@ export async function syncAnkiConnect() {
       let secNewSum = 0, cntNew = 0;
       let secLearnSum = 0, cntLearn = 0;
       let secRevSum = 0, cntRev = 0;
+      // Track unique cards reviewed per Anki study day across ALL non-excluded decks (incl. AnkiDroid!)
+      const uniqueByDay = {}; // { [dStr]: { cards: Map<cid, { cat, firstMs, lastMs }>, revs, firstMs, lastMs } }
 
       if (Array.isArray(multiRes)) {
         multiRes.forEach((item, idx) => {
@@ -270,6 +294,7 @@ export async function syncAnkiConnect() {
           for (const row of rows) {
             if (!Array.isArray(row) || row.length < 8) continue;
             const revMs = Number(row[0]) || 0;
+            const cid = row[1];
             if (revMs <= 0) continue;
             const durSec = Math.max(0, Math.min(180, (Number(row[7]) || 0) / 1000));
             const dStr = ankiStudyDateStr(revMs);
@@ -277,9 +302,34 @@ export async function syncAnkiConnect() {
             dayAcc[dStr].sec += durSec;
             dayAcc[dStr].cards += 1;
 
+            const prevIvl = Number(row[5]) || 0;
+            const revType = Number(row[8]) || 0;
+            const cardCat = (revType === 0 && prevIvl === 0)
+              ? 'b'
+              : (revType === 1 ? 'g' : 'r');
+
+            if (!isExcl) {
+              if (!uniqueByDay[dStr]) {
+                uniqueByDay[dStr] = { cards: new Map(), revs: 0, firstMs: revMs, lastMs: revMs };
+              }
+              const uDay = uniqueByDay[dStr];
+              uDay.revs += 1;
+              if (revMs < uDay.firstMs) uDay.firstMs = revMs;
+              if (revMs > uDay.lastMs) uDay.lastMs = revMs;
+              const cidKey = String(cid ?? `${revMs}_${uDay.revs}`);
+              const prevCard = uDay.cards.get(cidKey);
+              if (!prevCard) {
+                uDay.cards.set(cidKey, { cat: cardCat, firstMs: revMs, lastMs: revMs });
+              } else {
+                if (revMs < prevCard.firstMs) {
+                  prevCard.firstMs = revMs;
+                  prevCard.cat = cardCat; // Initial state at start of day determines B/R/G origin
+                }
+                if (revMs > prevCard.lastMs) prevCard.lastMs = revMs;
+              }
+            }
+
             if (!isExcl && revMs >= paceCutoffMs) {
-              const prevIvl = Number(row[5]) || 0;
-              const revType = Number(row[8]) || 0;
               if (revType === 0 && prevIvl === 0) {
                 secNewSum += durSec;
                 cntNew++;
@@ -303,7 +353,32 @@ export async function syncAnkiConnect() {
         });
       }
 
+      const nextDailyTimeline = {};
+      for (const [oldD, oldV] of Object.entries(store.state.anki.dailyTimeline || {})) {
+        if (oldD >= minKeepDateStr && oldD < cutoffDateStr && oldV) {
+          nextDailyTimeline[oldD] = oldV;
+        }
+      }
+      for (const [dStr, uDay] of Object.entries(uniqueByDay)) {
+        let bCnt = 0, rCnt = 0, gCnt = 0;
+        for (const cInfo of uDay.cards.values()) {
+          if (cInfo.cat === 'b') bCnt++;
+          else if (cInfo.cat === 'g') gCnt++;
+          else rCnt++;
+        }
+        nextDailyTimeline[dStr] = {
+          b: bCnt,
+          r: rCnt,
+          g: gCnt,
+          tot: bCnt + rCnt + gCnt,
+          revs: uDay.revs,
+          firstMs: uDay.firstMs,
+          lastMs: uDay.lastMs
+        };
+      }
+
       store.state.anki.reviewByDay = nextReviewByDay;
+      store.state.anki.dailyTimeline = nextDailyTimeline;
       store.state.anki.paceStats = {
         secNewReal: cntNew > 0 ? Math.round(secNewSum / cntNew) : 0,
         cntNew,
@@ -501,4 +576,296 @@ export function setManualAnki({ newCards, learnCards, reviewCards, secNew, secLe
   store.state.anki.updatedAt = nowTs;
   recordAnkiSyncPoint(getAnkiLoadSummary(), nowTs);
   store.save();
+}
+
+// ---------- Proportional Time-Axis Timeline Builder (Auto 04:00 Day-Starts + AnkiDroid Revlog + Daily Bars) ----------
+
+export function buildAnkiTimelineSeries({ range = '7d', nowMs = Date.now() } = {}) {
+  const anki = store.state.anki || {};
+  const excluded = anki.excludedDecks || [];
+  const rawSyncs = (Array.isArray(anki.syncHistory) ? anki.syncHistory : [])
+    .filter((p) => p && Number(p.ts) > 0)
+    .sort((a, b) => a.ts - b.ts);
+  const dailyTimeline = anki.dailyTimeline || {};
+  const reviewByDay = anki.reviewByDay || {};
+
+  const todayStudyDay = ankiStudyDateStr(nowMs);
+
+  // Helper: get reviewed card breakdown for any study day (exact dailyTimeline first, else fallback to reviewByDay)
+  const getDayReviewInfo = (dStr) => {
+    const tl = dailyTimeline[dStr];
+    const dayDecks = reviewByDay[dStr];
+    let sec = 0, rawCards = 0;
+    if (dayDecks && typeof dayDecks === 'object') {
+      for (const [fullName, stat] of Object.entries(dayDecks)) {
+        if (!stat) continue;
+        const shortName = fullName.split('::').pop() || fullName;
+        if (isAnkiDeckExcluded(fullName, shortName, excluded)) continue;
+        sec += Number(stat.sec) || 0;
+        rawCards += Number(stat.cards) || 0;
+      }
+    }
+    if (tl && (Number(tl.tot) || 0) > 0) {
+      return {
+        b: Number(tl.b) || 0,
+        r: Number(tl.r) || 0,
+        g: Number(tl.g) || 0,
+        tot: Number(tl.tot) || 0,
+        revs: Number(tl.revs) || rawCards || Number(tl.tot) || 0,
+        minutes: Math.round(sec / 60),
+        firstMs: Number(tl.firstMs) || 0,
+        lastMs: Number(tl.lastMs) || 0,
+        exactSplit: true
+      };
+    }
+    if (rawCards > 0) {
+      const approxUnique = Math.max(1, Math.round(rawCards * 0.78));
+      return {
+        b: 0,
+        r: 0,
+        g: approxUnique,
+        tot: approxUnique,
+        revs: rawCards,
+        minutes: Math.round(sec / 60),
+        firstMs: 0,
+        lastMs: 0,
+        exactSplit: false
+      };
+    }
+    return { b: 0, r: 0, g: 0, tot: 0, revs: 0, minutes: 0, firstMs: 0, lastMs: 0, exactSplit: false };
+  };
+
+  // Deduplicate raw syncs per study day so legacy noisy syncs never clutter the timeline
+  const syncsByDay = new Map();
+  for (const s of rawSyncs) {
+    const dStr = ankiStudyDateStr(s.ts);
+    if (!syncsByDay.has(dStr)) syncsByDay.set(dStr, []);
+    const arr = syncsByDay.get(dStr);
+    const prev = arr[arr.length - 1];
+    if (prev && prev.b === s.b && prev.r === s.r && prev.g === s.g) {
+      // Keep latest timestamp of identical state
+      prev.ts = s.ts;
+      continue;
+    }
+    if (prev && Math.abs(s.ts - prev.ts) < 5 * 60 * 1000) {
+      arr[arr.length - 1] = { ...s };
+      continue;
+    }
+    arr.push({ ...s });
+  }
+
+  // Determine start day & window bounds based on requested time range
+  const rangeDaysMap = { '1d': 1, '7d': 7, '14d': 14, '30d': 30 };
+  let startDay;
+  if (range === 'all') {
+    const candidateDays = [
+      ...Array.from(syncsByDay.keys()),
+      ...Object.keys(dailyTimeline),
+      ...Object.keys(reviewByDay)
+    ].filter((d) => d && d <= todayStudyDay).sort();
+    const earliest = candidateDays[0] || addDays(todayStudyDay, -13);
+    const cap90 = addDays(todayStudyDay, -89);
+    startDay = earliest < cap90 ? cap90 : earliest;
+  } else {
+    const nDays = rangeDaysMap[range] || 7;
+    startDay = addDays(todayStudyDay, -(nDays - 1));
+  }
+
+  // Enumerate every single study day from startDay through todayStudyDay
+  const dayList = [];
+  let cursor = startDay;
+  let guard = 0;
+  while (cursor <= todayStudyDay && guard < 120) {
+    dayList.push(cursor);
+    cursor = addDays(cursor, 1);
+    guard++;
+  }
+
+  const windowStartMs = ankiStudyDayStartMs(startDay);
+  const todayStartMs = ankiStudyDayStartMs(todayStudyDay);
+  const windowEndMs = range === '1d'
+    ? Math.max(nowMs + 15 * 60 * 1000, todayStartMs + 6 * 3600 * 1000)
+    : ankiStudyDayStartMs(addDays(todayStudyDay, 1)); // Full day columns Mo..today
+
+  // Build residual lookup from all known syncs (so unsynced AnkiDroid days have a realistic base carry-over)
+  const knownEndByDay = new Map();
+  for (const [dStr, arr] of syncsByDay.entries()) {
+    if (arr.length) knownEndByDay.set(dStr, arr[arr.length - 1]);
+  }
+  const sortedKnownDays = Array.from(knownEndByDay.keys()).sort();
+
+  const findCarryResidual = (dStr) => {
+    // Prefer most recent earlier synced day's end state; else nearest next synced day; else zero
+    let prevHit = null;
+    for (const kd of sortedKnownDays) {
+      if (kd < dStr) prevHit = knownEndByDay.get(kd);
+      else break;
+    }
+    if (prevHit) return { b: prevHit.b, r: prevHit.r, g: prevHit.g };
+    for (const kd of sortedKnownDays) {
+      if (kd > dStr) {
+        const nxt = knownEndByDay.get(kd);
+        return { b: nxt.b, r: nxt.r, g: nxt.g };
+      }
+    }
+    return { b: 0, r: 0, g: 0 };
+  };
+
+  const points = [];
+  const dailyBars = [];
+  let realCount = 0;
+  let reconstructedCount = 0;
+  let lastKnownResidual = findCarryResidual(startDay);
+
+  for (const dStr of dayList) {
+    const dayStartMs = ankiStudyDayStartMs(dStr);
+    const dayEndMs = ankiStudyDayStartMs(addDays(dStr, 1));
+    const daySyncs = (syncsByDay.get(dStr) || []).filter((s) => s.ts >= dayStartMs && s.ts <= Math.min(dayEndMs, nowMs + 60000));
+    const rev = getDayReviewInfo(dStr);
+
+    dailyBars.push({
+      dStr,
+      startMs: dayStartMs,
+      endMs: dayEndMs,
+      cardsDone: rev.tot,
+      revs: rev.revs,
+      bDone: rev.b,
+      rDone: rev.r,
+      gDone: rev.g,
+      minutes: rev.minutes,
+      hasSync: daySyncs.length > 0,
+      hasAnkiDroidNoSync: daySyncs.length === 0 && rev.tot > 0
+    });
+
+    if (daySyncs.length > 0) {
+      const firstSync = daySyncs[0];
+      const lastSync = daySyncs[daySyncs.length - 1];
+
+      // Determine whether we need a reconstructed 04:00 Day-Start anchor before the first sync
+      const syncHappenedEarlyBeforeReviews =
+        (firstSync.ts - dayStartMs) <= 45 * 60 * 1000 ||
+        (rev.tot === 0 && (firstSync.ts - dayStartMs) <= 4 * 3600 * 1000);
+
+      if (!syncHappenedEarlyBeforeReviews) {
+        // Reconstruct 04:00 Day-Start: remaining at firstSync + unique cards already completed before firstSync!
+        let preB = 0, preR = 0, preG = 0;
+        if (rev.tot > 0) {
+          if (!rev.firstMs || rev.lastMs <= firstSync.ts + 120000) {
+            preB = rev.b; preR = rev.r; preG = rev.g;
+          } else if (rev.firstMs < firstSync.ts) {
+            const span = Math.max(1, rev.lastMs - rev.firstMs);
+            const frac = Math.max(0.15, Math.min(1, (firstSync.ts - rev.firstMs) / span));
+            preB = Math.round(rev.b * frac);
+            preR = Math.round(rev.r * frac);
+            preG = Math.round(rev.g * frac);
+          }
+        }
+        const sB = firstSync.b + preB;
+        const sR = firstSync.r + preR;
+        const sG = firstSync.g + preG;
+        const sTot = sB + sR + sG;
+        points.push({
+          ts: dayStartMs,
+          dStr,
+          b: sB,
+          r: sR,
+          g: sG,
+          tot: sTot,
+          estMin: estimateAnkiMinutes({ newCards: sB, learnCards: sR, reviewCards: sG }),
+          reconstructed: true,
+          kind: 'day_start',
+          note: (preB + preR + preG) > 0
+            ? `Tagesanfang 04:00 (rekonstruiert aus Sync + ${preB + preR + preG} erledigten Karten)`
+            : 'Tagesanfang 04:00 (aus erstem Sync abgeleitet)'
+        });
+        reconstructedCount++;
+      }
+
+      // Emit real sync points: all distinct points in '1d' view, or clean start+end anchors in multi-day views!
+      const chosenSyncs = (range === '1d' || daySyncs.length <= 2)
+        ? daySyncs
+        : [firstSync, lastSync];
+
+      for (const s of chosenSyncs) {
+        points.push({
+          ts: s.ts,
+          dStr,
+          b: s.b,
+          r: s.r,
+          g: s.g,
+          tot: s.tot,
+          estMin: s.estMin ?? estimateAnkiMinutes({ newCards: s.b, learnCards: s.r, reviewCards: s.g }),
+          reconstructed: false,
+          kind: 'sync',
+          note: 'Echter Anki-Sync'
+        });
+        realCount++;
+      }
+
+      lastKnownResidual = { b: lastSync.b, r: lastSync.r, g: lastSync.g };
+    } else if (rev.tot > 0 || points.length > 0 || dStr === todayStudyDay) {
+      // NO laptop sync on this day (e.g. AnkiDroid-only day or quiet day):
+      // Emit reconstructed 04:00 Day-Start + post-AnkiDroid drop!
+      const res = lastKnownResidual || findCarryResidual(dStr);
+      const startB = res.b + rev.b;
+      const startR = res.r + rev.r;
+      const startG = res.g + rev.g;
+      const startTot = startB + startR + startG;
+
+      points.push({
+        ts: dayStartMs,
+        dStr,
+        b: startB,
+        r: startR,
+        g: startG,
+        tot: startTot,
+        estMin: estimateAnkiMinutes({ newCards: startB, learnCards: startR, reviewCards: startG }),
+        reconstructed: true,
+        kind: 'day_start',
+        note: rev.tot > 0
+          ? `Tagesanfang 04:00 (rekonstruiert · ${rev.tot} Karten via AnkiDroid/Revlog)`
+          : 'Tagesanfang 04:00 (kein Sync an diesem Tag)'
+      });
+      reconstructedCount++;
+
+      if (rev.tot > 0) {
+        const dropTs = rev.lastMs > dayStartMs && rev.lastMs <= Math.min(dayEndMs, nowMs)
+          ? rev.lastMs
+          : Math.min(nowMs, dayStartMs + 16 * 3600 * 1000); // default 20:00 if exact timestamp unavailable
+        const endTot = res.b + res.r + res.g;
+        points.push({
+          ts: dropTs,
+          dStr,
+          b: res.b,
+          r: res.r,
+          g: res.g,
+          tot: endTot,
+          estMin: estimateAnkiMinutes({ newCards: res.b, learnCards: res.r, reviewCards: res.g }),
+          reconstructed: true,
+          kind: 'ankidroid_drop',
+          note: `Nach ${rev.tot} Karten (AnkiDroid/Revlog · ohne Laptop-Sync)`
+        });
+        reconstructedCount++;
+      }
+    }
+  }
+
+  points.sort((a, b) => a.ts - b.ts);
+
+  // Compute clean day ticks for proportional time-axis gridlines
+  const dayTicks = dayList.map((dStr) => ({
+    dStr,
+    ts: ankiStudyDayStartMs(dStr)
+  }));
+
+  return {
+    range,
+    windowStartMs,
+    windowEndMs,
+    dayTicks,
+    points,
+    dailyBars,
+    realCount,
+    reconstructedCount
+  };
 }

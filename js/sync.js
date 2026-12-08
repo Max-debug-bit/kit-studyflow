@@ -364,6 +364,24 @@ export function mergeStates(localRaw, remoteRaw) {
     }
     merged.reviewByDay = mergedRevByDay;
 
+    // Merge dailyTimeline (per Anki study day unique completed cards incl. AnkiDroid; retain latest 180 days)
+    const lTl = (lAnki.dailyTimeline && typeof lAnki.dailyTimeline === 'object') ? lAnki.dailyTimeline : {};
+    const rTl = (rAnki.dailyTimeline && typeof rAnki.dailyTimeline === 'object') ? rAnki.dailyTimeline : {};
+    const allTlDays = Array.from(new Set([...Object.keys(lTl), ...Object.keys(rTl)])).sort().slice(-180);
+    const mergedTl = {};
+    for (const d of allTlDays) {
+      const a = lTl[d];
+      const b = rTl[d];
+      if (!a) { mergedTl[d] = b; continue; }
+      if (!b) { mergedTl[d] = a; continue; }
+      mergedTl[d] = (Number(b.tot) || 0) > (Number(a.tot) || 0)
+        ? b
+        : (Number(a.tot) || 0) > (Number(b.tot) || 0)
+          ? a
+          : ((Number(b.lastMs) || 0) >= (Number(a.lastMs) || 0) ? b : a);
+    }
+    merged.dailyTimeline = mergedTl;
+
     merged.updatedAt = Math.max(lTs, rTs);
     return merged;
   };

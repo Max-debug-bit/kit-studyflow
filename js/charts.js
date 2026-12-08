@@ -468,12 +468,19 @@ export function renderSimpleBarsSVG(items, { valueFormatter = (v) => String(v), 
   `;
 }
 
-export function renderAnkiSyncChartSVG(points = [], { mode = 'all', compact = false } = {}) {
-  // points: [{ ts, b, r, g, tot, estMin }] oldest -> newest, 1 point per Anki sync
-  if (!Array.isArray(points) || points.length === 0) return '';
-  const W = 560;
-  const H = compact ? 150 : 196;
-  const padL = 36, padR = 14, padT = 16, padB = 30;
+export function renderAnkiSyncChartSVG(seriesOrPoints = [], { mode = 'all', compact = false } = {}) {
+  // Supports both new buildAnkiTimelineSeries() object AND legacy raw points array
+  const isSeries = seriesOrPoints && !Array.isArray(seriesOrPoints) && Array.isArray(seriesOrPoints.points);
+  const points = isSeries ? seriesOrPoints.points : (Array.isArray(seriesOrPoints) ? seriesOrPoints : []);
+  const dailyBars = isSeries && Array.isArray(seriesOrPoints.dailyBars) ? seriesOrPoints.dailyBars : [];
+  const dayTicks = isSeries && Array.isArray(seriesOrPoints.dayTicks) ? seriesOrPoints.dayTicks : [];
+  const range = isSeries ? (seriesOrPoints.range || '7d') : 'all';
+
+  if (!points.length && !dailyBars.some((b) => b.cardsDone > 0)) return '';
+
+  const W = 580;
+  const H = compact ? 162 : 216;
+  const padL = 38, padR = 14, padT = 16, padB = 30;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
   const n = points.length;
@@ -481,81 +488,151 @@ export function renderAnkiSyncChartSVG(points = [], { mode = 'all', compact = fa
   const showTotal = mode === 'all' || mode === 'total';
   const showBRG = mode === 'all' || mode === 'brg';
 
+  const minTs = isSeries
+    ? seriesOrPoints.windowStartMs
+    : (n ? points[0].ts : Date.now() - 86400000);
+  const maxTs = isSeries
+    ? seriesOrPoints.windowEndMs
+    : Math.max(minTs + 3600000, n ? points[n - 1].ts : Date.now());
+  const spanMs = Math.max(60 * 1000, maxTs - minTs);
+
   let rawMax = 10;
   for (const p of points) {
     if (showTotal) rawMax = Math.max(rawMax, Number(p.tot) || 0);
     if (showBRG) rawMax = Math.max(rawMax, Number(p.b) || 0, Number(p.r) || 0, Number(p.g) || 0);
   }
-  const stepUnit = rawMax > 200 ? 50 : rawMax > 60 ? 20 : 10;
-  const yMax = Math.max(10, Math.ceil((rawMax * 1.08) / stepUnit) * stepUnit);
+  for (const b of dailyBars) {
+    rawMax = Math.max(rawMax, Number(b.cardsDone) || 0);
+  }
+  const stepUnit = rawMax > 250 ? 50 : rawMax > 80 ? 20 : 10;
+  const yMax = Math.max(10, Math.ceil((rawMax * 1.1) / stepUnit) * stepUnit);
 
-  const xOf = (i) => (n === 1 ? padL + plotW / 2 : padL + (plotW * i) / (n - 1));
+  const xOfTs = (ts) => {
+    const clamped = Math.max(minTs, Math.min(maxTs, Number(ts) || minTs));
+    return padL + ((clamped - minTs) / spanMs) * plotW;
+  };
   const yOf = (val) => padT + plotH - (Math.max(0, Number(val) || 0) / yMax) * plotH;
-  const poly = (getter) => points.map((p, i) => `${xOf(i).toFixed(1)},${yOf(getter(p)).toFixed(1)}`).join(' ');
+
+  // Build segment-by-segment line paths so reconstructed spans render cleanly dashed
+  const buildSegmentedLines = (getter, color, width) => {
+    if (n < 2) return '';
+    const out = [];
+    for (let i = 1; i < n; i++) {
+      const a = points[i - 1];
+      const b = points[i];
+      const isDash = Boolean(a.reconstructed || b.reconstructed);
+      out.push(
+        `<line x1="${xOfTs(a.ts).toFixed(1)}" y1="${yOf(getter(a)).toFixed(1)}" x2="${xOfTs(b.ts).toFixed(1)}" y2="${yOf(getter(b)).toFixed(1)}" stroke="${color}" stroke-width="${width}" stroke-linecap="round"${isDash ? ' stroke-dasharray="4 3" opacity="0.82"' : ''} />`
+      );
+    }
+    return out.join('');
+  };
 
   const totalAreaPts = n >= 2 && showTotal
-    ? `${xOf(0).toFixed(1)},${(padT + plotH).toFixed(1)} ${poly((p) => p.tot)} ${xOf(n - 1).toFixed(1)},${(padT + plotH).toFixed(1)}`
+    ? `${xOfTs(points[0].ts).toFixed(1)},${(padT + plotH).toFixed(1)} ${points.map((p) => `${xOfTs(p.ts).toFixed(1)},${yOf(p.tot).toFixed(1)}`).join(' ')} ${xOfTs(points[n - 1].ts).toFixed(1)},${(padT + plotH).toFixed(1)}`
     : '';
 
-  // Day-change vertical dividers
-  const dayDividers = [];
-  for (let i = 1; i < n; i++) {
-    const prevD = toDateStr(new Date(points[i - 1].ts));
-    const curD = toDateStr(new Date(points[i].ts));
-    if (curD !== prevD) {
-      const mx = (xOf(i - 1) + xOf(i)) / 2;
-      dayDividers.push(`<line x1="${mx.toFixed(1)}" y1="${padT}" x2="${mx.toFixed(1)}" y2="${padT + plotH}" stroke="var(--border-strong)" stroke-dasharray="2 3" stroke-width="1" />`);
-    }
+  // Subtle vertical day dividers & true proportional X-axis labels
+  let gridLinesHtml = '';
+  let xLabelsHtml = '';
+  if (range === '1d') {
+    // 4-hour ticks across Today (04:00 -> Jetzt)
+    const tickStepMs = spanMs <= 8 * 3600000 ? 2 * 3600000 : 4 * 3600000;
+    const ticks = [];
+    for (let t = minTs; t <= maxTs; t += tickStepMs) ticks.push(t);
+    if (ticks[ticks.length - 1] < maxTs - 3600000) ticks.push(maxTs);
+    gridLinesHtml = ticks.slice(1).map((t) => {
+      const x = xOfTs(t).toFixed(1);
+      return `<line x1="${x}" y1="${padT}" x2="${x}" y2="${padT + plotH}" stroke="var(--border)" stroke-dasharray="2 3" stroke-width="1" />`;
+    }).join('');
+    xLabelsHtml = ticks.map((t, idx) => {
+      const anchor = idx === 0 ? 'start' : idx === ticks.length - 1 ? 'end' : 'middle';
+      return `<text x="${xOfTs(t).toFixed(1)}" y="${H - 7}" text-anchor="${anchor}" font-size="9.5" fill="var(--text-soft)" font-family="var(--mono)">${toTimeStr(new Date(t))}</text>`;
+    }).join('');
+  } else if (dayTicks.length) {
+    const maxLabels = compact ? 5 : 7;
+    const step = Math.max(1, Math.ceil(dayTicks.length / maxLabels));
+    gridLinesHtml = dayTicks.slice(1).map((dt) => {
+      const x = xOfTs(dt.ts).toFixed(1);
+      return `<line x1="${x}" y1="${padT}" x2="${x}" y2="${padT + plotH}" stroke="var(--border)" stroke-dasharray="2 3" stroke-width="1" />`;
+    }).join('');
+    xLabelsHtml = dayTicks.map((dt, idx) => {
+      if (idx % step !== 0 && idx !== dayTicks.length - 1) return '';
+      // Center label inside the day column when multi-day columns exist
+      const nextTs = idx + 1 < dayTicks.length ? dayTicks[idx + 1].ts : maxTs;
+      const cx = (xOfTs(dt.ts) + xOfTs(nextTs)) / 2;
+      const lbl = fmtDateShort(dt.dStr).slice(0, 5);
+      return `<text x="${cx.toFixed(1)}" y="${H - 7}" text-anchor="middle" font-size="9.5" fill="var(--text-soft)" font-family="var(--mono)">${lbl}</text>`;
+    }).join('');
   }
 
-  // Pick up to 5 evenly spaced X labels so timestamps never overlap
-  const maxLabels = compact ? 4 : 5;
-  const labelIdxSet = new Set([0, n - 1]);
-  if (n > 2) {
-    const innerCount = Math.min(n - 2, maxLabels - 2);
-    for (let k = 1; k <= innerCount; k++) {
-      labelIdxSet.add(Math.round((k * (n - 1)) / (innerCount + 1)));
-    }
-  }
-
-  let prevLabelDay = '';
-  const xLabelsHtml = Array.from(labelIdxSet).sort((a, b) => a - b).map((idx) => {
-    const dt = new Date(points[idx].ts);
-    const dStr = toDateStr(dt);
-    const shortD = fmtDateShort(dStr).slice(0, 5);
-    const tStr = toTimeStr(dt);
-    const labelTxt = dStr === prevLabelDay ? tStr : `${shortD} ${tStr}`;
-    prevLabelDay = dStr;
-    const anchor = n === 1 ? 'middle' : idx === 0 ? 'start' : idx === n - 1 ? 'end' : 'middle';
-    return `<text x="${xOf(idx).toFixed(1)}" y="${H - 7}" text-anchor="${anchor}" font-size="9.5" fill="var(--text-soft)" font-family="var(--mono)">${escapeHtml(labelTxt)}</text>`;
+  // Subtle Daily Reviewed-Cards Bars along bottom (100% exact from revlog incl. AnkiDroid!)
+  const dailyBarsHtml = dailyBars.map((bar) => {
+    if (!bar.cardsDone) return '';
+    const x1 = xOfTs(bar.startMs);
+    const x2 = xOfTs(Math.min(maxTs, bar.endMs));
+    const colW = Math.max(4, x2 - x1);
+    const barW = Math.max(4, Math.min(28, colW * 0.56));
+    const bx = x1 + (colW - barW) / 2;
+    const h = Math.max(3, (bar.cardsDone / yMax) * plotH);
+    const by = padT + plotH - h;
+    const srcTag = bar.hasAnkiDroidNoSync ? 'AnkiDroid/Revlog (ohne Laptop-Sync)' : 'Revlog';
+    const splitTxt = (bar.bDone || bar.rDone || bar.gDone)
+      ? ` · B:${bar.bDone} R:${bar.rDone} G:${bar.gDone}`
+      : '';
+    const tip = `${fmtDateShort(bar.dStr)} · ${bar.cardsDone} erledigte Karten (${bar.revs} Reviews · ${bar.minutes} min · ${srcTag}${splitTxt})`;
+    return `
+      <g class="bar-hit" data-tip="${escapeHtml(tip)}" style="cursor:pointer;">
+        <rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2.5"
+          fill="var(--kit)" opacity="${bar.hasAnkiDroidNoSync ? '0.26' : '0.18'}"
+          ${bar.hasAnkiDroidNoSync ? 'stroke="var(--kit)" stroke-width="0.9" stroke-dasharray="2 2"' : ''} />
+      </g>
+    `;
   }).join('');
 
-  const dotR = n > 35 ? 2.3 : compact ? 2.8 : 3.3;
-  const hitSlotW = n === 1 ? plotW : Math.max(8, plotW / n);
+  const dotR = n > 36 ? 2.4 : compact ? 2.8 : 3.3;
 
   const hitGroups = points.map((p, i) => {
-    const cx = xOf(i);
+    const cx = xOfTs(p.ts);
+    const prevX = i > 0 ? xOfTs(points[i - 1].ts) : padL;
+    const nextX = i < n - 1 ? xOfTs(points[i + 1].ts) : (padL + plotW);
+    const hitLeft = i === 0 ? Math.max(padL, cx - 16) : (prevX + cx) / 2;
+    const hitRight = i === n - 1 ? Math.min(padL + plotW, cx + 16) : (cx + nextX) / 2;
+    const hitW = Math.max(10, hitRight - hitLeft);
+
     const dt = new Date(p.ts);
-    const dStr = fmtDateShort(toDateStr(dt));
+    const dStr = fmtDateShort(p.dStr || toDateStr(dt));
     const tStr = toTimeStr(dt);
     const prev = i > 0 ? points[i - 1] : null;
     const delta = prev ? (Number(p.tot) || 0) - (Number(prev.tot) || 0) : null;
-    const deltaTxt = delta !== null ? ` (${delta > 0 ? '+' : ''}${delta} seit letztem Sync)` : '';
-    const tip = `Sync ${dStr} ${tStr} · Gesamt: ${p.tot} Karten (~${p.estMin || 0} min)${deltaTxt} · Blau: ${p.b} · Rot: ${p.r} · Grün: ${p.g}`;
+    const deltaTxt = delta !== null ? ` (${delta > 0 ? '+' : ''}${delta})` : '';
+    const kindNote = p.note ? ` · ${p.note}` : '';
+    const tip = `${dStr} ${tStr} · Fällig: ${p.tot} Karten (~${p.estMin || 0} min)${deltaTxt} · B:${p.b} R:${p.r} G:${p.g}${kindNote}`;
+
+    const isRecon = Boolean(p.reconstructed);
+    const mkDot = (cy, col, extraR = 0) => isRecon
+      ? `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${(dotR + extraR).toFixed(1)}" fill="var(--bg-elev)" stroke="${col}" stroke-width="1.6" />`
+      : `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${(dotR + extraR).toFixed(1)}" fill="${col}" stroke="var(--bg-elev)" stroke-width="1" />`;
 
     return `
       <g class="bar-hit" data-tip="${escapeHtml(tip)}" style="cursor:pointer;">
-        <rect x="${(cx - hitSlotW / 2).toFixed(1)}" y="${padT}" width="${hitSlotW.toFixed(1)}" height="${plotH}" fill="transparent" />
-        ${showBRG ? `<circle cx="${cx.toFixed(1)}" cy="${yOf(p.g).toFixed(1)}" r="${dotR}" fill="var(--kit)" />` : ''}
-        ${showBRG ? `<circle cx="${cx.toFixed(1)}" cy="${yOf(p.b).toFixed(1)}" r="${dotR}" fill="var(--learn)" />` : ''}
-        ${showBRG ? `<circle cx="${cx.toFixed(1)}" cy="${yOf(p.r).toFixed(1)}" r="${dotR}" fill="var(--danger)" />` : ''}
-        ${showTotal ? `<circle cx="${cx.toFixed(1)}" cy="${yOf(p.tot).toFixed(1)}" r="${(dotR + 0.5).toFixed(1)}" fill="var(--anki)" stroke="var(--bg-elev)" stroke-width="1" />` : ''}
+        <rect x="${hitLeft.toFixed(1)}" y="${padT}" width="${hitW.toFixed(1)}" height="${plotH}" fill="transparent" />
+        ${showBRG ? mkDot(yOf(p.g), 'var(--kit)', -0.3) : ''}
+        ${showBRG ? mkDot(yOf(p.b), 'var(--learn)', -0.3) : ''}
+        ${showBRG ? mkDot(yOf(p.r), 'var(--danger)', -0.3) : ''}
+        ${showTotal ? mkDot(yOf(p.tot), 'var(--anki)', 0.4) : ''}
       </g>
     `;
   }).join('');
 
   return `
-    <svg viewBox="0 0 ${W} ${H}" aria-label="Anki Sync Verlauf">
+    <svg viewBox="0 0 ${W} ${H}" aria-label="Anki Zeitverlauf">
+      <defs>
+        <linearGradient id="ankiAreaGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--anki)" stop-opacity="0.16" />
+          <stop offset="100%" stop-color="var(--anki)" stop-opacity="0.01" />
+        </linearGradient>
+      </defs>
       ${[0, 0.5, 1].map((t) => {
         const val = Math.round(yMax * t);
         const y = yOf(val);
@@ -564,12 +641,13 @@ export function renderAnkiSyncChartSVG(points = [], { mode = 'all', compact = fa
           <text x="${padL - 6}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--text-soft)" font-family="var(--mono)">${val}</text>
         `;
       }).join('')}
-      ${dayDividers.join('')}
-      ${totalAreaPts ? `<polygon fill="rgba(244, 114, 182, 0.09)" points="${totalAreaPts}" />` : ''}
-      ${n >= 2 && showBRG ? `<polyline fill="none" stroke="var(--kit)" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round" points="${poly((p) => p.g)}" />` : ''}
-      ${n >= 2 && showBRG ? `<polyline fill="none" stroke="var(--learn)" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round" points="${poly((p) => p.b)}" />` : ''}
-      ${n >= 2 && showBRG ? `<polyline fill="none" stroke="var(--danger)" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round" points="${poly((p) => p.r)}" />` : ''}
-      ${n >= 2 && showTotal ? `<polyline fill="none" stroke="var(--anki)" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" points="${poly((p) => p.tot)}" />` : ''}
+      ${gridLinesHtml}
+      ${dailyBarsHtml}
+      ${totalAreaPts ? `<polygon fill="url(#ankiAreaGrad)" points="${totalAreaPts}" pointer-events="none" />` : ''}
+      ${showBRG ? buildSegmentedLines((p) => p.g, 'var(--kit)', 1.8) : ''}
+      ${showBRG ? buildSegmentedLines((p) => p.b, 'var(--learn)', 1.8) : ''}
+      ${showBRG ? buildSegmentedLines((p) => p.r, 'var(--danger)', 1.8) : ''}
+      ${showTotal ? buildSegmentedLines((p) => p.tot, 'var(--anki)', 2.3) : ''}
       ${hitGroups}
       ${xLabelsHtml}
     </svg>

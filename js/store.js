@@ -317,8 +317,9 @@ export function createDefaultState() {
       manualDue: 0,         // legacy fallback
       autoLogTime: true,    // automatically sync today's real Anki revlog time into daily Anki entry
       decks: [],    // { name, fullName, group, due, newCards, learnCards, reviewCards }
-      syncHistory: [], // [{ ts, b, r, g, tot, estMin }] — 1 point per Anki sync
+      syncHistory: [], // [{ ts, b, r, g, tot, estMin }] — deduplicated Anki sync snapshots
       reviewByDay: {}, // { 'YYYY-MM-DD': { [deckFullName]: { sec, cards } } } from Anki revlog
+      dailyTimeline: {}, // { 'YYYY-MM-DD': { b, r, g, tot, revs, firstMs, lastMs } } unique completed cards/day incl. AnkiDroid
       paceStats: null, // { secNewReal, cntNew, secLearnReal, cntLearn, secRevReal, cntRev }
       excludedDecks: [], // deck names/fullNames manually hidden from count & time
       excludedMeta: {}   // { [deckKey]: { excluded: boolean, ts: number } } for conflict-safe 2-way merge
@@ -590,6 +591,7 @@ class Store {
       delete merged.anki.todayMinutes;
       if (!Array.isArray(merged.anki.syncHistory)) merged.anki.syncHistory = [];
       if (!merged.anki.reviewByDay || typeof merged.anki.reviewByDay !== 'object') merged.anki.reviewByDay = {};
+      if (!merged.anki.dailyTimeline || typeof merged.anki.dailyTimeline !== 'object') merged.anki.dailyTimeline = {};
       if (merged.anki.autoLogTime === undefined) merged.anki.autoLogTime = true;
     }
     return this._migrateState(merged, Number(data?.schemaVersion || 1));
@@ -2496,6 +2498,14 @@ class Store {
           if (Object.keys(outDay).length) mergedRev[d] = outDay;
         }
         this.state.anki.reviewByDay = mergedRev;
+        const curTl = (this.state.anki.dailyTimeline && typeof this.state.anki.dailyTimeline === 'object') ? this.state.anki.dailyTimeline : {};
+        const incTl = (parsed.anki.dailyTimeline && typeof parsed.anki.dailyTimeline === 'object') ? parsed.anki.dailyTimeline : {};
+        const mergedTl = {};
+        for (const d of Array.from(new Set([...Object.keys(curTl), ...Object.keys(incTl)])).sort().slice(-180)) {
+          const a = curTl[d], b = incTl[d];
+          mergedTl[d] = (Number(b?.tot) || 0) > (Number(a?.tot) || 0) ? b : (a || b);
+        }
+        this.state.anki.dailyTimeline = mergedTl;
         this.state.anki.updatedAt = nowTs;
       }
 
