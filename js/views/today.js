@@ -6,6 +6,7 @@ import {
   toTimeStr,
   addDays,
   fmtMin,
+  fmtHours,
   fmtDateDE,
   fmtDateShort,
   pad2,
@@ -47,13 +48,16 @@ import {
 } from '../anki.js';
 import {
   renderDailyRingSVG,
+  renderMiniRingSVG,
   renderDayTimelineSVG,
   renderRestOfDaySVG,
   renderTimerProjectionSVG,
   renderCaffeineCurveSVG,
   renderAnkiSyncChartSVG,
+  renderWeeklyBurndownSVG,
   bindChartTooltips
 } from '../charts.js';
+import { computeWeeklyRemainingWorkload } from '../stats-analytics.js';
 import { icon } from '../icons.js';
 
 let lastEntryFeedback = '';
@@ -67,6 +71,7 @@ let todayAnkiRange = '7d';
 const TODAY_SECTION_LABELS = {
   ring: 'Tagesring',
   checklist: 'Heutige Aufgaben',
+  burndown: 'Wochen-Burn-Down',
   anki: 'Anki heute & Details',
   lectures: 'Heutige Vorlesungen',
   autopilot: 'Nacharbeit erkannt',
@@ -187,6 +192,13 @@ export function renderTodayView(root, ctx) {
   const timerProj = timerStatus ? renderTimerProjectionSVG(live, timerStatus) : null;
   const todayOrder = normalizeTodayOrder(store.state.ui?.todayOrder);
   const liveOpen = ui.d_live !== false;
+  const burndownOpen = ui.d_burndown !== false;
+  const todayWl = computeWeeklyRemainingWorkload({ nowDate: now });
+  const todayWlTot = Math.max(1, todayWl.totalExpectedMin);
+  const todayWlPctDone = (todayWl.totalDoneMin / todayWlTot) * 100;
+  const todayWlPctSched = (todayWl.totalScheduledOpenMin / todayWlTot) * 100;
+  const todayWlPctUnsched = (todayWl.unscheduledPensumMin / todayWlTot) * 100;
+  const todayWlPctAnki = (todayWl.totalAnkiRemainingMin / todayWlTot) * 100;
 
   const sections = {
     ring: `
@@ -517,6 +529,62 @@ export function renderTodayView(root, ctx) {
         <div class="xs muted">${icon('refresh', 13)} Nacharbeit erkannt (erscheint automatisch nach beendeten Vorlesungen)</div>
       </section>
     ` : ''),
+
+    burndown: `
+      <section class="card ${burndownOpen ? '' : 'collapsed'}" data-collapse="d_burndown" id="today-burndown-card">
+        <button class="collapsible-header" data-toggle="d_burndown">
+          <h2 class="card-title">
+            ${icon('chart', 15)} Wochen-Burn-Down
+            <span class="pill ${todayWl.totalRemainingMin === 0 ? 'kit' : 'learn'} mono">${todayWl.completionPct} % · noch ~${fmtHours(todayWl.totalRemainingMin)}</span>
+          </h2>
+          <span class="chevron">${icon('chevron', 16)}</span>
+        </button>
+        <div class="collapsible-body">
+          ${burndownOpen ? `
+            <div class="row-between" style="gap:10px;margin-bottom:10px;flex-wrap:wrap;">
+              <div class="row" style="gap:10px;align-items:center;min-width:0;">
+                ${renderMiniRingSVG(todayWl.completionPct, todayWl.completionPct >= 90 ? 'var(--kit)' : 'var(--learn)', {
+                  size: 56, stroke: 6, centerTop: `${todayWl.completionPct}%`, centerSub: ''
+                })}
+                <div style="min-width:0;">
+                  <div class="small" style="font-weight:640;">
+                    <span style="color:var(--kit);">${fmtHours(todayWl.totalDoneMin)}</span>
+                    <span class="muted"> / ${fmtHours(todayWl.totalExpectedMin)} Soll abgehakt</span>
+                  </div>
+                  <div class="xs muted">
+                    Noch ~<strong>${fmtHours(todayWl.totalRemainingMin)}</strong> (~${fmtMin(todayWl.neededPerDayMin)}/Tag) · real ${fmtMin(todayWl.totalRealLoggedMin)}
+                  </div>
+                </div>
+              </div>
+              <div class="row" style="gap:6px;flex-shrink:0;">
+                <button type="button" class="btn btn-xs ${todayWl.includeAnki ? 'btn-primary' : ''}" id="btn-today-wl-anki" title="Anki-Puffer im Burn-Down ein- oder ausschalten">
+                  ${todayWl.includeAnki ? '✓ Anki drin' : '+ Anki'}
+                </button>
+                <button type="button" class="btn btn-xs" id="btn-today-wl-stats" title="Details in Statistik öffnen">Statistik</button>
+              </div>
+            </div>
+
+            <div class="progress-stack" style="height:7px;margin-bottom:8px;">
+              ${todayWlPctDone > 0 ? `<div class="progress-seg" style="width:${todayWlPctDone.toFixed(1)}%;background:var(--kit);"></div>` : ''}
+              ${todayWlPctSched > 0 ? `<div class="progress-seg" style="width:${todayWlPctSched.toFixed(1)}%;background:var(--learn);"></div>` : ''}
+              ${todayWlPctUnsched > 0 ? `<div class="progress-seg" style="width:${todayWlPctUnsched.toFixed(1)}%;background:var(--purple);"></div>` : ''}
+              ${todayWlPctAnki > 0 ? `<div class="progress-seg" style="width:${todayWlPctAnki.toFixed(1)}%;background:var(--anki);"></div>` : ''}
+            </div>
+
+            <div class="row-between xs soft" style="margin-bottom:4px;gap:6px;flex-wrap:wrap;">
+              <span>Rest-Pensum Mo → So${todayWl.includeAnki ? ' · inkl. Anki' : ' · ohne Anki'}</span>
+              <div class="row" style="gap:10px;">
+                <span class="legend-item"><span class="legend-dot" style="background:var(--learn)"></span>Restberg</span>
+                <span class="legend-item"><span class="legend-dot" style="background:var(--purple)"></span>Prognose</span>
+                <span class="legend-item"><span class="legend-dot" style="background:var(--text-soft)"></span>Ideal</span>
+              </div>
+            </div>
+            <div class="chart-box">${renderWeeklyBurndownSVG(todayWl, { compact: true })}</div>
+            <div class="chart-tooltip">Tippe auf einen Tag für abgehakte Soll-Stunden &amp; Restberg.</div>
+          ` : ''}
+        </div>
+      </section>
+    `,
 
     live_quote: `
       <section class="card ${liveOpen ? '' : 'collapsed'}" data-collapse="d_live">
@@ -1128,11 +1196,11 @@ export function renderTodayView(root, ctx) {
   });
 
   // Collapsibles (lazy cards render on expand so collapsed cards stay zero-cost!)
-  const lazyCollapseKeys = new Set(['d_anki_card', 'd_live', 'd_caf', 'd_wake', 'd_ent']);
+  const lazyCollapseKeys = new Set(['d_anki_card', 'd_live', 'd_burndown', 'd_caf', 'd_wake', 'd_ent']);
   root.querySelectorAll('[data-toggle]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const key = btn.getAttribute('data-toggle');
-      const curOpen = key === 'd_live' ? store.state.ui[key] !== false : Boolean(store.state.ui[key]);
+      const curOpen = (key === 'd_live' || key === 'd_burndown') ? store.state.ui[key] !== false : Boolean(store.state.ui[key]);
       const nextOpen = !curOpen;
       store.state.ui[key] = nextOpen;
       store.save({ skipSync: true, silent: true });
@@ -1143,6 +1211,13 @@ export function renderTodayView(root, ctx) {
       }
     });
   });
+
+  root.querySelector('#btn-today-wl-anki')?.addEventListener('click', () => {
+    store.state.ui.burndownIncludeAnki = !store.state.ui.burndownIncludeAnki;
+    store.save({ skipSync: true, silent: true });
+    renderTodayView(root, ctx);
+  });
+  root.querySelector('#btn-today-wl-stats')?.addEventListener('click', () => navigate('stats'));
 
   root.querySelector('#quick-wake-save')?.addEventListener('click', () => {
     const val = root.querySelector('#quick-wake-input')?.value;

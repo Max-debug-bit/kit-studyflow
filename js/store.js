@@ -173,6 +173,7 @@ export function dateTimeToMs(dStr, tStr) {
 export const DEFAULT_TODAY_ORDER = [
   'ring',
   'checklist',
+  'burndown',
   'anki',
   'lectures',
   'autopilot',
@@ -194,6 +195,14 @@ export function normalizeTodayOrder(order) {
         seen.add(k);
         out.push(k);
       }
+    }
+  }
+  // Place newly added 'burndown' directly below 'checklist' on upgrade so it is immediately visible
+  if (Array.isArray(order) && order.length > 0 && !seen.has('burndown') && validSet.has('burndown')) {
+    const chkIdx = out.indexOf('checklist');
+    if (chkIdx >= 0) {
+      out.splice(chkIdx + 1, 0, 'burndown');
+      seen.add('burndown');
     }
   }
   for (const k of DEFAULT_TODAY_ORDER) {
@@ -260,6 +269,7 @@ export function createDefaultState() {
       d_hero: true,
       d_live: true,
       d_plan: true,
+      d_burndown: true,
       d_anki_card: false,
       d_entry_open: false,
       d_caf: false,
@@ -272,6 +282,7 @@ export function createDefaultState() {
       weekCatalogOpen: false,
       weekModulesOpen: false,
       plannerApiOpen: false,
+      burndownIncludeAnki: false,
       todayOrder: [...DEFAULT_TODAY_ORDER],
       statsOrder: [...DEFAULT_STATS_ORDER],
       statsCollapsed: { ...DEFAULT_STATS_COLLAPSED },

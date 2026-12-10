@@ -710,13 +710,14 @@ export function renderWeekPaceSparkSVG(spark = [], color = 'var(--learn)') {
   `;
 }
 
-export function renderWeeklyBurndownSVG(wl) {
+export function renderWeeklyBurndownSVG(wl, { compact = false } = {}) {
   if (!wl || !Array.isArray(wl.days) || !wl.days.length) return '';
-  const W = 580, H = 228;
-  const padL = 44, padR = 16, padT = 18, padB = 34;
+  const W = 580, H = compact ? 182 : 228;
+  const padL = 44, padR = 16, padT = compact ? 14 : 18, padB = compact ? 28 : 34;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
   const days = wl.days;
+  const gradId = compact ? 'sfBurnGradCompact' : 'sfBurnGrad';
 
   // 8 x-points: Start (Mo 00:00 = index 0) + after each day Mo..So (indices 1..7)
   const maxRemMin = Math.max(
@@ -770,7 +771,7 @@ export function renderWeeklyBurndownSVG(wl) {
   return `
     <svg viewBox="0 0 ${W} ${H}" aria-label="Wochen-Restaufwand Burn-Down Graph">
       <defs>
-        <linearGradient id="sfBurnGrad" x1="0" y1="0" x2="0" y2="1">
+        <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stop-color="var(--learn)" stop-opacity="0.24" />
           <stop offset="100%" stop-color="var(--learn)" stop-opacity="0.01" />
         </linearGradient>
@@ -785,7 +786,7 @@ export function renderWeeklyBurndownSVG(wl) {
         `;
       }).join('')}
 
-      <!-- Subtle Daily Bars (Done vs Planned Open) -->
+      <!-- Subtle Daily Bars (Done Soll vs Planned Open) -->
       ${days.map((d, i) => {
         const cx = xDayCenter(i);
         const x = cx - barW / 2;
@@ -793,13 +794,14 @@ export function renderWeeklyBurndownSVG(wl) {
         const hDone = (d.doneMin / yMaxMin) * plotH;
         const hPlan = ((d.scheduledOpenMin + d.ankiRemMin) / yMaxMin) * plotH;
         const remAfter = d.actualRem !== null ? d.actualRem : d.projectedRem;
-        const tip = `${d.wd} (${fmtDateShort(d.d)}) · Geschafft: ${fmtMin(d.doneMin)} · Offen geplant: ${fmtMin(d.scheduledOpenMin)}${d.ankiRemMin > 0 ? ` (+${d.ankiRemMin}m Anki)` : ''} · Rest danach: ~${fmtMin(remAfter || 0)}`;
+        const realPart = (d.isPast || d.isToday) && d.realLoggedDayMin > 0 ? ` (real ${fmtMin(d.realLoggedDayMin)})` : '';
+        const tip = `${d.wd} (${fmtDateShort(d.d)}) · Abgehakt (Soll): ${fmtMin(d.doneMin)}${realPart} · Offen: ${fmtMin(d.scheduledOpenMin)}${d.ankiRemMin > 0 ? ` (+${d.ankiRemMin}m Anki)` : ''} · Restberg: ~${fmtMin(remAfter || 0)}`;
         return `
           <g class="bar-hit" data-tip="${escapeHtml(tip)}" style="cursor:pointer;">
             <rect x="${(cx - slotW / 2).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH}" fill="${d.isToday ? 'rgba(96, 165, 250, 0.05)' : 'transparent'}" />
             ${hDone > 0 ? `<rect x="${x.toFixed(1)}" y="${(yBase - hDone).toFixed(1)}" width="${barW.toFixed(1)}" height="${hDone.toFixed(1)}" rx="3" fill="var(--kit)" opacity="0.48" />` : ''}
             ${hPlan > 0 ? `<rect x="${x.toFixed(1)}" y="${(yBase - hDone - hPlan).toFixed(1)}" width="${barW.toFixed(1)}" height="${hPlan.toFixed(1)}" rx="3" fill="var(--learn)" opacity="0.24" stroke="var(--learn)" stroke-width="0.9" stroke-dasharray="2 2" />` : ''}
-            <text x="${cx.toFixed(1)}" y="${H - 12}" text-anchor="middle" font-size="10" font-weight="${d.isToday ? '700' : '500'}" font-family="var(--mono)" fill="${d.isToday ? 'var(--learn)' : 'var(--text-soft)'}">${d.wd}${d.isToday ? '•' : ''}</text>
+            <text x="${cx.toFixed(1)}" y="${H - (compact ? 9 : 12)}" text-anchor="middle" font-size="10" font-weight="${d.isToday ? '700' : '500'}" font-family="var(--mono)" fill="${d.isToday ? 'var(--learn)' : 'var(--text-soft)'}">${d.wd}${d.isToday ? '•' : ''}</text>
           </g>
         `;
       }).join('')}
@@ -808,7 +810,7 @@ export function renderWeeklyBurndownSVG(wl) {
       <polyline fill="none" stroke="var(--text-soft)" stroke-width="1.3" stroke-dasharray="4 4" opacity="0.55" points="${idealPts}" />
 
       <!-- Actual Burn-Down Area & Curve -->
-      ${actualArea ? `<polygon fill="url(#sfBurnGrad)" points="${actualArea}" pointer-events="none" />` : ''}
+      ${actualArea ? `<polygon fill="url(#${gradId})" points="${actualArea}" pointer-events="none" />` : ''}
       ${actualCoords.length >= 2 ? `<polyline fill="none" stroke="var(--learn)" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" points="${actualPoly}" pointer-events="none" />` : ''}
 
       <!-- Projected Remaining Line -->

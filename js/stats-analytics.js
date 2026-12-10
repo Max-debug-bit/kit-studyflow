@@ -625,13 +625,14 @@ export function computeWeeklyRadarSignals(todayStr = toDateStr(), nowDate = new 
   };
 }
 
-// ---------- 2. Weekly Expected Workload, Remaining Burn-Down & Feasibility ----------
+// ---------- 2. Weekly Expected Workload, Theoretical Burn-Down & Feasibility ----------
 
-export function computeWeeklyRemainingWorkload({ weekOffset = 0, basisOverride = null, nowDate = new Date() } = {}) {
+export function computeWeeklyRemainingWorkload({ weekOffset = 0, basisOverride = null, includeAnki = null, nowDate = new Date() } = {}) {
   const todayStr = toDateStr(nowDate);
   const monday = addDays(getMondayOfWeek(todayStr), weekOffset * 7);
   const sunday = addDays(monday, 6);
   const basis = basisOverride || store.getEstBasis();
+  const withAnki = includeAnki !== null ? Boolean(includeAnki) : Boolean(store.state.ui?.burndownIncludeAnki);
   const cal = store.getCalibratedTaskCatalog(basis);
   const workload = getWeeklyExpectedWorkload(monday, { catalog: cal, estBasis: basis });
   const anki = getAnkiLoadSummary();
@@ -642,10 +643,50 @@ export function computeWeeklyRemainingWorkload({ weekOffset = 0, basisOverride =
   const patterns = store.getPersonalPatterns(todayStr);
   const st = store.getOverallStats();
 
+  // Pure theoretical (estimated) task hours per day:
+  // Checking off a task moves its FULL estimated duration from "open" to "done" on its completion day
+  // without shrinking the weekly start mountain or depending on real logged stopwatch minutes!
+  const doneEstByDay = {};
+  const openEstByDay = {};
+  const doneCountByDay = {};
+  const openCountByDay = {};
+  const hasAnkiChkByDay = {};
+  const isCurrentWeek = todayStr >= monday && todayStr <= sunday;
+
+  for (const it of (store.state.checklist || [])) {
+    if (!it || it.kind === 'p') continue;
+    if (!withAnki && it.kind === 'a') continue;
+
+    const inWeekByPlan = Boolean(it.d && it.d >= monday && it.d <= sunday);
+    const hasDoneDateInWeek = Boolean(it.done && it.doneDate && it.doneDate >= monday && it.doneDate <= sunday);
+    if (!inWeekByPlan && !hasDoneDateInWeek) continue;
+
+    if (it.kind === 'a' && inWeekByPlan) {
+      hasAnkiChkByDay[it.d] = true;
+    }
+
+    const fullEst = estimateChecklistItemMinutes(it, cal, basis);
+    if (it.done) {
+      let creditDay = hasDoneDateInWeek ? it.doneDate : it.d;
+      if (isCurrentWeek && creditDay > todayStr) creditDay = todayStr;
+      if (creditDay < monday) creditDay = monday;
+      if (creditDay > sunday) creditDay = sunday;
+      doneEstByDay[creditDay] = (doneEstByDay[creditDay] || 0) + fullEst;
+      doneCountByDay[creditDay] = (doneCountByDay[creditDay] || 0) + 1;
+    } else if (inWeekByPlan) {
+      openEstByDay[it.d] = (openEstByDay[it.d] || 0) + fullEst;
+      openCountByDay[it.d] = (openCountByDay[it.d] || 0) + 1;
+    }
+  }
+
   const days = [];
   let totalDoneMin = 0;
+  let totalRealLoggedMin = 0;
   let totalScheduledOpenMin = 0;
   let totalAnkiRemainingMin = 0;
+  let totalAnkiDoneMin = 0;
+  let totalDoneTaskCount = 0;
+  let totalOpenTaskCount = 0;
   let totalUniWeekMin = 0;
   let remainingCapacityMin = 0;
   let remainingWorkDays = 0;
@@ -659,29 +700,29 @@ export function computeWeeklyRemainingWorkload({ weekOffset = 0, basisOverride =
     const isToday = d === todayStr;
     const isFuture = d > todayStr;
 
-    // Done learning+Anki time for this day
-    const doneMin = (isPast || isToday)
-      ? actualDay.learnTotal
-      : bdPlan.doneLearnMin;
+    const realLoggedDayMin = (isPast || isToday)
+      ? (withAnki ? actualDay.learnTotal : actualDay.l)
+      : 0;
 
-    // Open scheduled checklist time (only count on today/future, plus overdue open on past days of THIS week!)
-    const scheduledOpenMin = bdPlan.openLearnMin;
-
-    // Remaining Anki buffer for today & future days of this week
+    // Optional theoretical Anki buffer per day (fixed minDailyAnki, only when toggle is ON & not already a checklist item)
+    let ankiDoneMin = 0;
     let ankiRemMin = 0;
-    if (isToday) {
-      if (!ankiDoneToday) {
-        if (anki.totalDue > 0) {
-          ankiRemMin = ankiSyncedToday
-            ? Math.min(anki.estMinutes, Math.max(0, minDailyAnki - actualDay.a))
-            : Math.max(0, Math.min(minDailyAnki, anki.estMinutes) - actualDay.a);
-        } else if (actualDay.a === 0 && !ankiSyncedToday) {
-          ankiRemMin = minDailyAnki;
-        }
+    if (withAnki && !hasAnkiChkByDay[d]) {
+      if (isPast) {
+        if (store.isAnkiDoneDay(d) || actualDay.a >= 5) ankiDoneMin = minDailyAnki;
+      } else if (isToday) {
+        if (ankiDoneToday) ankiDoneMin = minDailyAnki;
+        else ankiRemMin = minDailyAnki;
+      } else if (isFuture) {
+        ankiRemMin = minDailyAnki;
       }
-    } else if (isFuture) {
-      ankiRemMin = minDailyAnki;
     }
+
+    const doneTaskMin = doneEstByDay[d] || 0;
+    const doneMin = doneTaskMin + ankiDoneMin;
+    const scheduledOpenMin = openEstByDay[d] || 0;
+    const doneTasks = doneCountByDay[d] || 0;
+    const openTasks = openCountByDay[d] || 0;
 
     // Historical daily learning capacity for remaining days (today + future)
     const liveCount = bdPlan.lectures.filter((l) => !l.cancelled && l.mode === 'live' && l.override !== 'skipped').length;
@@ -689,7 +730,9 @@ export function computeWeeklyRemainingWorkload({ weekOffset = 0, basisOverride =
     let estDayCapacity = 0;
     if (isToday || isFuture) {
       if (isRest && !isToday) {
-        estDayCapacity = Math.max(minDailyAnki, Number(store.state.planningPrefs?.restDayMinMinutes ?? 30));
+        estDayCapacity = withAnki
+          ? Math.max(minDailyAnki, Number(store.state.planningPrefs?.restDayMinMinutes ?? 30))
+          : Math.max(0, Number(store.state.planningPrefs?.restDayMinMinutes ?? 30) - minDailyAnki);
       } else {
         const cap = patterns.capacityByUniLoad;
         const baseCap = liveCount === 0
@@ -697,16 +740,20 @@ export function computeWeeklyRemainingWorkload({ weekOffset = 0, basisOverride =
           : liveCount <= 2
             ? (cap.mediumUniAvgMin || st.avgActive || store.state.goal || 120)
             : (cap.heavyUniAvgMin || Math.round((st.avgActive || 120) * 0.7));
-        // On today, only count remaining portion of capacity not yet used
-        estDayCapacity = isToday ? Math.max(0, Math.round(baseCap - actualDay.learnTotal)) : Math.round(baseCap);
+        const adjCap = withAnki ? baseCap : Math.max(30, baseCap - minDailyAnki);
+        estDayCapacity = isToday ? Math.max(0, Math.round(adjCap - realLoggedDayMin)) : Math.round(adjCap);
         if (!isRest || isToday) remainingWorkDays++;
       }
       remainingCapacityMin += estDayCapacity;
     }
 
     totalDoneMin += doneMin;
+    totalRealLoggedMin += realLoggedDayMin;
     totalScheduledOpenMin += scheduledOpenMin;
     totalAnkiRemainingMin += ankiRemMin;
+    totalAnkiDoneMin += ankiDoneMin;
+    totalDoneTaskCount += doneTasks;
+    totalOpenTaskCount += openTasks;
     totalUniWeekMin += bdPlan.uniTotalMin;
 
     days.push({
@@ -717,6 +764,11 @@ export function computeWeeklyRemainingWorkload({ weekOffset = 0, basisOverride =
       isFuture,
       isRest,
       doneMin,
+      doneTaskMin,
+      ankiDoneMin,
+      realLoggedDayMin,
+      doneTasks,
+      openTasks,
       scheduledOpenMin,
       ankiRemMin,
       uniMin: bdPlan.uniTotalMin,
@@ -726,12 +778,13 @@ export function computeWeeklyRemainingWorkload({ weekOffset = 0, basisOverride =
   }
 
   // Unscheduled open items from Wochen-Pensum (timetable rules + backlog not yet placed on a day)
-  const unscheduledPensumMin = workload.openItems.reduce((s, x) => s + (Number(x.estMin) || 0), 0);
+  const openPensumItems = (workload.openItems || []).filter((x) => withAnki || x.kind !== 'a');
+  const unscheduledPensumMin = openPensumItems.reduce((s, x) => s + (Number(x.estMin) || 0), 0);
   const totalRemainingMin = totalScheduledOpenMin + unscheduledPensumMin + totalAnkiRemainingMin;
   const totalExpectedMin = totalDoneMin + totalRemainingMin;
   const completionPct = totalExpectedMin > 0 ? Math.min(100, Math.round((totalDoneMin / totalExpectedMin) * 100)) : 100;
 
-  // Build 7-day Burn-Down trajectory (remaining weekly hours after each day Mo..So)
+  // Build 7-day theoretical Burn-Down trajectory (remaining weekly Soll-Stunden after each day Mo..So)
   const activeBurnDays = sundayFree ? 6 : 7;
   const futureCount = Math.max(1, days.filter((x) => x.isToday || (x.isFuture && (!sundayFree || x.wd !== 'So'))).length);
   const unschedPerRemDay = unscheduledPensumMin / futureCount;
@@ -801,13 +854,18 @@ export function computeWeeklyRemainingWorkload({ weekOffset = 0, basisOverride =
     monday,
     sunday,
     basis,
+    includeAnki: withAnki,
     days: burndown,
     totalExpectedMin,
     totalDoneMin,
+    totalRealLoggedMin,
+    totalDoneTaskCount,
+    totalOpenTaskCount,
     totalScheduledOpenMin,
     unscheduledPensumMin,
-    unscheduledCount: workload.openItems.length,
+    unscheduledCount: openPensumItems.length,
     totalAnkiRemainingMin,
+    totalAnkiDoneMin,
     totalRemainingMin,
     totalUniWeekMin,
     completionPct,

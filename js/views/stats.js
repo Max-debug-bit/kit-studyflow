@@ -360,26 +360,31 @@ export function renderStatsView(root, { toast } = {}) {
       bodyHtml: `
         <div class="row-between" style="margin-bottom:12px;gap:8px;flex-wrap:wrap;">
           <div class="xs muted">
-            Woche <strong>${fmtDateShort(wl.monday)}–${fmtDateShort(wl.sunday)}</strong> · Gesamt erwartet: <strong class="mono">${fmtHours(wl.totalExpectedMin)}</strong> Lernen/Anki (+ ${fmtHours(wl.totalUniWeekMin)} Live-Uni)
+            Woche <strong>${fmtDateShort(wl.monday)}–${fmtDateShort(wl.sunday)}</strong> · Theoretisches Pensum: <strong class="mono">${fmtHours(wl.totalExpectedMin)}</strong>${wl.includeAnki ? ' (inkl. Anki)' : ' (ohne Anki)'} · + ${fmtHours(wl.totalUniWeekMin)} Live-Uni
           </div>
-          <div class="segmented" title="Zeitbasis für offene Schätzungen">
-            <button type="button" data-wl-basis="custom" class="${activeBasis === 'custom' ? 'active' : ''}">Eigene</button>
-            <button type="button" data-wl-basis="avg" class="${activeBasis === 'avg' ? 'active' : ''}">Ø</button>
-            <button type="button" data-wl-basis="p75" class="${activeBasis === 'p75' ? 'active' : ''}">P75</button>
+          <div class="row" style="gap:6px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-xs ${wl.includeAnki ? 'btn-primary' : ''}" id="btn-wl-toggle-anki" title="Anki-Tagespuffer im Burn-Down ein- oder ausschalten">
+              ${wl.includeAnki ? '✓ Anki drin' : '+ Anki'}
+            </button>
+            <div class="segmented" title="Zeitbasis für geschätzte Aufgaben-Stunden">
+              <button type="button" data-wl-basis="custom" class="${activeBasis === 'custom' ? 'active' : ''}">Eigene</button>
+              <button type="button" data-wl-basis="avg" class="${activeBasis === 'avg' ? 'active' : ''}">Ø</button>
+              <button type="button" data-wl-basis="p75" class="${activeBasis === 'p75' ? 'active' : ''}">P75</button>
+            </div>
           </div>
         </div>
 
         <div class="stats-hero-strip">
           <div class="stats-ring-col">
             ${renderMiniRingSVG(wl.completionPct, wl.completionPct >= 90 ? 'var(--kit)' : 'var(--learn)', {
-              size: 92, stroke: 9, centerTop: `${wl.completionPct}%`, centerSub: 'geschafft'
+              size: 92, stroke: 9, centerTop: `${wl.completionPct}%`, centerSub: 'abgehakt'
             })}
           </div>
           <div class="grid-3" style="flex:1;min-width:220px;">
             <div class="kpi-box">
-              <div class="kpi-label">Schon geschafft</div>
+              <div class="kpi-label">Abgehakt (Soll)</div>
               <div class="kpi-val kit">${fmtHours(wl.totalDoneMin)}</div>
-              <div class="xs muted">${fmtMin(wl.totalDoneMin)} geloggt</div>
+              <div class="xs muted">Real geloggt: ${fmtMin(wl.totalRealLoggedMin)}</div>
             </div>
             <div class="kpi-box">
               <div class="kpi-label">Noch übrig</div>
@@ -389,7 +394,7 @@ export function renderStatsView(root, { toast } = {}) {
             <div class="kpi-box">
               <div class="kpi-label">Davon unverteilt</div>
               <div class="kpi-val purple">~${fmtMin(wl.unscheduledPensumMin)}</div>
-              <div class="xs muted">${wl.unscheduledCount} im Pensum · Anki ~${fmtMin(wl.totalAnkiRemainingMin)}</div>
+              <div class="xs muted">${wl.unscheduledCount} im Pensum${wl.includeAnki ? ` · Anki ~${fmtMin(wl.totalAnkiRemainingMin)}` : ' · ohne Anki'}</div>
             </div>
           </div>
         </div>
@@ -397,31 +402,31 @@ export function renderStatsView(root, { toast } = {}) {
         <!-- Stacked Breakdown Bar -->
         <div style="margin:12px 0 6px;">
           <div class="progress-stack" style="height:10px;">
-            ${pctDone > 0 ? `<div class="progress-seg" style="width:${pctDone.toFixed(1)}%;background:var(--kit);" title="Geschafft: ${fmtMin(wl.totalDoneMin)}"></div>` : ''}
+            ${pctDone > 0 ? `<div class="progress-seg" style="width:${pctDone.toFixed(1)}%;background:var(--kit);" title="Abgehakt (Soll): ${fmtMin(wl.totalDoneMin)}"></div>` : ''}
             ${pctSched > 0 ? `<div class="progress-seg" style="width:${pctSched.toFixed(1)}%;background:var(--learn);" title="Geplant & offen: ${fmtMin(wl.totalScheduledOpenMin)}"></div>` : ''}
             ${pctUnsched > 0 ? `<div class="progress-seg" style="width:${pctUnsched.toFixed(1)}%;background:var(--purple);" title="Unverteiltes Wochen-Pensum: ${fmtMin(wl.unscheduledPensumMin)}"></div>` : ''}
             ${pctAnkiRem > 0 ? `<div class="progress-seg" style="width:${pctAnkiRem.toFixed(1)}%;background:var(--anki);" title="Anki-Puffer Restwoche: ${fmtMin(wl.totalAnkiRemainingMin)}"></div>` : ''}
           </div>
           <div class="legend" style="margin-top:6px;">
-            <span class="legend-item"><span class="legend-dot" style="background:var(--kit)"></span>Geschafft (${fmtMin(wl.totalDoneMin)})</span>
+            <span class="legend-item"><span class="legend-dot" style="background:var(--kit)"></span>Abgehakt (${fmtMin(wl.totalDoneMin)})</span>
             <span class="legend-item"><span class="legend-dot" style="background:var(--learn)"></span>Geplant offen (${fmtMin(wl.totalScheduledOpenMin)})</span>
             ${wl.unscheduledPensumMin > 0 ? `<span class="legend-item"><span class="legend-dot" style="background:var(--purple)"></span>Unverteilt (${fmtMin(wl.unscheduledPensumMin)})</span>` : ''}
-            ${wl.totalAnkiRemainingMin > 0 ? `<span class="legend-item"><span class="legend-dot" style="background:var(--anki)"></span>Anki-Puffer (${fmtMin(wl.totalAnkiRemainingMin)})</span>` : ''}
+            ${wl.includeAnki && wl.totalAnkiRemainingMin > 0 ? `<span class="legend-item"><span class="legend-dot" style="background:var(--anki)"></span>Anki-Puffer (${fmtMin(wl.totalAnkiRemainingMin)})</span>` : ''}
           </div>
         </div>
 
         <!-- Burn-Down SVG Graph -->
         <div style="margin-top:12px;">
-          <div class="row-between xs soft" style="margin-bottom:4px;">
-            <span>Wochen-Burn-Down (Rest-Aufwand Mo → So)</span>
+          <div class="row-between xs soft" style="margin-bottom:4px;gap:6px;flex-wrap:wrap;">
+            <span>Wochen-Burn-Down (theoretisches Rest-Pensum Mo → So${wl.includeAnki ? ' · inkl. Anki' : ' · ohne Anki'})</span>
             <div class="row" style="gap:10px;">
-              <span class="legend-item"><span class="legend-dot" style="background:var(--learn)"></span>Echt</span>
+              <span class="legend-item"><span class="legend-dot" style="background:var(--learn)"></span>Restberg</span>
               <span class="legend-item"><span class="legend-dot" style="background:var(--purple)"></span>Prognose</span>
               <span class="legend-item"><span class="legend-dot" style="background:var(--text-soft)"></span>Ideal</span>
             </div>
           </div>
           <div class="chart-box">${renderWeeklyBurndownSVG(wl)}</div>
-          <div class="chart-tooltip">Tippe oder fahre über einen Wochentag für Geschafft, Geplant &amp; verbleibenden Wochen-Berg.</div>
+          <div class="chart-tooltip">Tippe oder fahre über einen Wochentag für abgehakte Soll-Stunden, Offen &amp; Restberg.</div>
         </div>
 
         <!-- Feasibility Verdict -->
@@ -1073,7 +1078,13 @@ export function renderStatsView(root, { toast } = {}) {
     renderStatsView(root, { toast });
   });
 
-  // ---------- Workload Basis, History, Subjects, Anki & Report ----------
+  // ---------- Workload Basis, Anki Toggle, History, Subjects, Anki & Report ----------
+  root.querySelector('#btn-wl-toggle-anki')?.addEventListener('click', () => {
+    store.state.ui.burndownIncludeAnki = !store.state.ui.burndownIncludeAnki;
+    store.save({ skipSync: true, silent: true });
+    renderStatsView(root, { toast });
+  });
+
   root.querySelectorAll('[data-wl-basis]').forEach((btn) => {
     btn.addEventListener('click', () => {
       workloadBasisOverride = btn.getAttribute('data-wl-basis');

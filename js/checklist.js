@@ -149,10 +149,16 @@ export function toggleBacklogDone(id) {
   const b = store.state.backlog.find((x) => x.id === id);
   if (!b) return;
   const nextDone = b.status !== 'done';
+  const todayStr = toDateStr();
   b.status = nextDone ? 'done' : 'open';
   b.updatedAt = Date.now();
   for (const c of store.state.checklist) {
-    if (c.backlogId === id) { c.done = nextDone; c.updatedAt = Date.now(); }
+    if (c.backlogId === id) {
+      c.done = nextDone;
+      if (nextDone) c.doneDate = todayStr;
+      else delete c.doneDate;
+      c.updatedAt = Date.now();
+    }
   }
   reconcileBacklogStatus();
   store.save();
@@ -470,6 +476,8 @@ export function toggleChecklistItem(id) {
   const item = store.state.checklist.find((x) => x.id === id);
   if (!item) return null;
   item.done = !item.done;
+  if (item.done) item.doneDate = toDateStr();
+  else delete item.doneDate;
   item.updatedAt = Date.now();
   reconcileBacklogStatus();
   store.save();
