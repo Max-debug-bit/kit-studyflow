@@ -565,7 +565,7 @@ class Store {
       },
       anki: { ...def.anki, ...(data.anki || {}) },
       planningPrefs: { ...def.planningPrefs, ...(data.planningPrefs || {}) },
-      ai: { ...def.ai, ...(data.ai || {}) },
+      ai: { ...def.ai, ...(data.ai || {}), syncApiKeyInGist: false },
       w: { ...(data.w || {}) },
       sx: { ...(data.sx || {}) },
       modules: { ...(data.modules || {}) },

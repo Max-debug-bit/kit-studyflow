@@ -112,13 +112,16 @@ async function readHttpErrorDetail(res) {
   return detail ? `HTTP ${res.status}: ${detail}` : `HTTP ${res.status}`;
 }
 
-function buildSyncPayload({ stripApiKey = false } = {}) {
+function buildSyncPayload() {
   const clone = JSON.parse(JSON.stringify(store.state));
   // Always strip bulky raw ICS from kit-studyflow-state.json (calendar syncs separately via kit-calendar.ics)
   // so mobile keepalive payloads remain well below the ~58 KB browser limit!
   clone.icsRaw = '';
-  if ((stripApiKey || !clone.ai?.syncApiKeyInGist) && clone.ai) {
+  // SECURITY: Never upload Gemini API keys to GitHub Gist!
+  // GitHub Secret Scanning scans even secret Gists and triggers automatic key revocation by Google Cloud.
+  if (clone.ai) {
     clone.ai.apiKey = '';
+    clone.ai.syncApiKeyInGist = false;
   }
   return clone;
 }
@@ -422,19 +425,12 @@ export function mergeStates(localRaw, remoteRaw) {
   const aiLoser = aiWinner === remote ? local : remote;
   const aiPrefsUpdatedAt = Math.max(lAiTs, rAiTs);
 
-  // Respect explicit API key deletion when syncApiKeyInGist is on, while preserving local key when remote stripped it
-  const syncKeyEnabled = Boolean(aiWinner.ai?.syncApiKeyInGist);
-  let resolvedApiKey;
-  if (syncKeyEnabled && (lAiTs !== rAiTs)) {
-    resolvedApiKey = aiWinner.ai?.apiKey || '';
-  } else {
-    resolvedApiKey = local.ai?.apiKey || remote.ai?.apiKey || '';
-  }
-
+  // SECURITY: Gemini API key is strictly device-local and NEVER synced via GitHub Gist
   const mergedAi = {
     ...aiLoser.ai,
     ...aiWinner.ai,
-    apiKey: resolvedApiKey,
+    apiKey: local.ai?.apiKey || '',
+    syncApiKeyInGist: false,
     chatClearedAt,
     chat: mergedChat
   };
@@ -595,9 +591,9 @@ export async function pushToGist({ forceArchive = false, keepalive = false, forc
     }
 
     if (shouldWriteArchive) {
-      // ALWAYS strip both raw ICS and Gemini API key from weekly archive snapshots!
+      // Weekly archive snapshot (always stripped of raw ICS & Gemini API key)
       filesBody[`${ARCHIVE_PREFIX}${weekKey}.json`] = {
-        content: JSON.stringify(buildSyncPayload({ stripApiKey: true }))
+        content: JSON.stringify(buildSyncPayload())
       };
     }
 
@@ -693,7 +689,8 @@ export function restoreArchiveSnapshot(jsonContent, label = 'Wochen-Archiv', { s
   const keepIcs = store.state.icsRaw || '';
   const keepIcsAt = store.state.icsUpdatedAt || 0;
   const next = store._mergeDefaults(parsed);
-  if (!next.ai.apiKey && localKey) next.ai.apiKey = localKey;
+  next.ai.apiKey = localKey;
+  next.ai.syncApiKeyInGist = false;
   // Weekly archives strip icsRaw -> always preserve local calendar!
   if (!next.icsRaw && keepIcs) {
     next.icsRaw = keepIcs;
@@ -750,7 +747,8 @@ export async function pullFromGist({ preferRemote = false, fromBackgroundSync = 
         const keepIcs = store.state.icsRaw || '';
         const keepIcsAt = store.state.icsUpdatedAt || 0;
         const next = store._mergeDefaults(remoteState);
-        if (!next.ai.apiKey && localKey) next.ai.apiKey = localKey;
+        next.ai.apiKey = localKey;
+        next.ai.syncApiKeyInGist = false;
         if (!next.icsRaw && keepIcs) {
           next.icsRaw = keepIcs;
           next.icsUpdatedAt = keepIcsAt;
@@ -770,8 +768,9 @@ export async function pullFromGist({ preferRemote = false, fromBackgroundSync = 
         reconcileBacklogStatus();
         const lecRes = store.state.autoLogLectures ? syncDayLecturesToProductive(toDateStr(), { save: false }) : { changed: false };
         const afterSig = canonicalSyncSig(store.state);
+        const remoteHadApiKey = Boolean(remoteState?.ai?.apiKey && String(remoteState.ai.apiKey).trim());
         updatedState = afterSig !== localBeforeSig || Boolean(lecRes?.changed);
-        needsPushBack = afterSig !== remoteSig || Boolean(lecRes?.changed);
+        needsPushBack = afterSig !== remoteSig || Boolean(lecRes?.changed) || remoteHadApiKey;
         if (updatedState) {
           store.save({ skipSync: true, preserveTimestamp: true, fromBackgroundSync, skipUndo: true });
         }

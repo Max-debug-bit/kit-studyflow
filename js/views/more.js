@@ -155,10 +155,9 @@ export function renderMoreView(root, ctx) {
               <label>Studien-Profil für die KI</label>
               <textarea id="s-notes" class="input">${esc(store.state.ai.studyNotes || '')}</textarea>
             </div>
-            <label class="row" style="cursor:pointer;">
-              <input type="checkbox" id="s-sync-gkey" ${store.state.ai.syncApiKeyInGist ? 'checked' : ''} />
-              <span class="small">Gemini API-Key im privaten GitHub Gist mitsynchronisieren</span>
-            </label>
+            <div class="xs muted">
+              Aus Sicherheitsgründen bleibt dein Gemini API-Key ausschließlich lokal auf diesem Gerät und wird niemals in den GitHub Gist hochgeladen (Übertragung aufs Handy optional per QR-Code „Gerät koppeln“).
+            </div>
             <div class="row">
               <button class="btn btn-primary btn-sm" id="btn-save-ai">Speichern</button>
               <button class="btn btn-sm" id="btn-test-ai">Verbindung testen</button>
@@ -171,7 +170,7 @@ export function renderMoreView(root, ctx) {
           <div class="card-header">
             <h2 class="card-title">${icon('cloud', 15)} GitHub Gist Cloud-Sync (Win 11 ↔ Pixel 9a)</h2>
             <div class="row" style="gap:6px;">
-              <span class="pill">App v27</span>
+              <span class="pill">App v28</span>
               <span class="pill ${store.secrets.lastSyncStatus === 'ok' ? 'kit' : store.secrets.lastSyncStatus === 'err' ? 'danger' : ''}">
                 ${store.secrets.lastSyncAt ? `Sync ${toTimeStr(new Date(store.secrets.lastSyncAt))}` : 'Lokal'}
               </span>
@@ -326,10 +325,10 @@ export function renderMoreView(root, ctx) {
     store.state.ai.apiKey = root.querySelector('#s-gkey').value.trim();
     store.state.ai.model = root.querySelector('#s-gmodel').value;
     store.state.ai.studyNotes = root.querySelector('#s-notes').value.trim();
-    store.state.ai.syncApiKeyInGist = root.querySelector('#s-sync-gkey').checked;
+    store.state.ai.syncApiKeyInGist = false;
     store.state.aiPrefsUpdatedAt = Date.now();
     store.save();
-    toast('KI-Einstellungen gespeichert.', 'ok');
+    toast('KI-Einstellungen gespeichert (API-Key bleibt rein lokal).', 'ok');
   });
 
   root.querySelector('#btn-test-ai')?.addEventListener('click', async () => {
